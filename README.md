@@ -119,6 +119,15 @@ pip install -e ".[cv,dev]"   # dependencies only; install the torch build for yo
 export TENNIS_DATA_ROOT=/path/to/tennis-data   # weights and outputs; run commands from the repo root
 ```
 
+To check a GPU machine before anything else (driver, every GPU, PyTorch cu128, NVDEC decode of a
+synthetic 1080p clip, optionally a tailnet link), run the standalone preflight. It needs no
+checkout, no sudo and no video, and installs into a throwaway folder it removes afterwards:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/maxsegan/openhawk/main/scripts/box_preflight.sh
+bash box_preflight.sh                              # add --coordinator <tailnet host> for the link check
+```
+
 ## Model weights
 
 The authors' trained weights (event model, ball crop fine-tunes, Stage-1 view and serve heads,
