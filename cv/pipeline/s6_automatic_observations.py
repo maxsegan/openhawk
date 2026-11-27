@@ -22,7 +22,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from cv.pipeline import artifact_cache, paths, provenance, resolution
+from cv.pipeline import artifact_cache, cadence_gate_bypass, paths, provenance, resolution
 from cv.pipeline.players import source_clock_ordinals
 from cv.pipeline.source_timebase import NativeClockIrregularError, audit_timestamps, frame_pts
 
@@ -949,6 +949,12 @@ def build_observations(
         fps=fps,
         streak_centre=automatic_ball_streak_centre,
     )
+    # Development only (TENNIS_CADENCE_GATE_BYPASS=dev): one observation per exposure.
+    ball_rows, repeated = cadence_gate_bypass.repeated_picture_rows_for_clip(
+        ball_rows, inputs.ball.parent, inputs.clip
+    )
+    if repeated is not None:
+        native_support = {**native_support, "cadence_gate_bypass": repeated}
     rows_by_frame = {r["frame"]: r for r in ball_rows}
     observations = []
     for image in images:

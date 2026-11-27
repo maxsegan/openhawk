@@ -178,6 +178,7 @@ def _clip_result(clip_dir: Path, context: tuple) -> tuple[str, dict, bool, str]:
         net_row=net_rows,
         phase_profile=args.phase_profile,
         native_cut_continuity=args.native_cut_continuity,
+        **({"minimum_cut_difference": args.shot_cut_floor} if args.shot_cut_floor else {}),
         **(
             {"court_anchor": _court_anchor(match_dir, clip_dir)} if args.court_anchor_camera else {}
         ),
@@ -288,6 +289,13 @@ def main() -> None:
         "--native-cut-continuity",
         action="store_true",
         help="optional native qualification of sampled cut proposals; default disabled",
+    )
+    parser.add_argument(
+        "--shot-cut-floor",
+        type=float,
+        default=0.0,
+        help="optional absolute floor on the shot-cut thumbnail difference (TENNIS_SHOT_CUT_FLOOR"
+        " via the runners); default 0 = the clip z-score rule alone",
     )
     parser.add_argument(
         "--court-anchor-camera",

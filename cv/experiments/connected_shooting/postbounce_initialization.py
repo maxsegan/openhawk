@@ -69,15 +69,21 @@ def knot_positions(state, frames, bounce, scene):
         rebound = bounce_reference.court_bounce(v, incoming_spin, scene.surface, position=x)
         outgoing, _ = measured_dynamics.rebound_velocity(rebound, scene.bounce_profile)
         theta = np.r_[x, outgoing, spin_coordinates(x, outgoing, rebound.spin)]
-        xyz[after] = measured_dynamics.simulate(
-            theta,
-            outgoing_start,
-            frames[after],
-            scene.fps,
-            scene.surface,
-            bounce_profile=scene.bounce_profile,
-            **({"initial_successive_grounds": 1} if passive_bounce.active() != "off" else {}),
-        )[0]
+        from cv.pipeline import s6_rifle_spin
+
+        # The seed's incoming spin is pure topspin (no roll), so lateral_kick adds nothing at
+        # this first bounce and the measured law above is exact for every passive mode. The
+        # relaunch is not a racket launch: no rifle cap or racket plane applies to its spin.
+        with s6_rifle_spin.not_a_launch():
+            xyz[after] = measured_dynamics.simulate(
+                theta,
+                outgoing_start,
+                frames[after],
+                scene.fps,
+                scene.surface,
+                bounce_profile=scene.bounce_profile,
+                **({"initial_successive_grounds": 1} if passive_bounce.active() != "off" else {}),
+            )[0]
     return xyz
 
 
@@ -306,6 +312,10 @@ def seed(
             camera_distortion=None
             if scene.camera_distortion is None
             else (scene.camera_distortion[i],),
+            # As the search's own per-flight split: a multi-flight scene with a net hit
+            # or a terminal net tail could not be seeded flight by flight before.
+            net_hit_frames=None if scene.net_hit_frames is None else (scene.net_hit_frames[i],),
+            terminal_net_tail=scene.terminal_net_tail if i == len(fallback) - 1 else None,
         )
         state, record = (
             seed_flight(

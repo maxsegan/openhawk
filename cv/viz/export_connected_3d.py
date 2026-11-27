@@ -1305,6 +1305,19 @@ def _bounces(
                 ),
                 "label_note": label.get("note"),
                 "annotation_origin": label.get("annotation_origin"),
+                # lateral_kick: the fitted sideways kick (absent under the heading-preserving law)
+                **(
+                    {
+                        "lateral": {
+                            "kick_mps": _round(bounce["lateral_kick_mps"], 4),
+                            "deflection_deg": _round(bounce.get("lateral_deflection_deg"), 3),
+                            "roll_in_rad_s": _round(bounce.get("lateral_roll_in"), 2),
+                            "roll_used_rad_s": _round(bounce.get("lateral_roll_used"), 2),
+                        }
+                    }
+                    if bounce.get("lateral_kick_mps") is not None
+                    else {}
+                ),
             }
         )
     return output

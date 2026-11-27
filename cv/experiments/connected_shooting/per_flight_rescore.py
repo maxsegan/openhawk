@@ -442,6 +442,7 @@ def build_context(args: argparse.Namespace, report: dict) -> dict:
         observation_fallback=observation_fallback,
         fallback_receipt=fallback_receipt,
         exit_partial_endings=report["configuration"].get("exit_partial_endings") == "on",
+        terminal_latent_grounds=report["configuration"].get("terminal_latent_grounds", "off"),
     )
     net_groups = tuple(
         np.asarray(

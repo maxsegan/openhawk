@@ -94,7 +94,9 @@ def integrate(
     ground_settling=False,
 ):
     """Run the net-transition propagation once; see measured_dynamics.integrate."""
-    spin = spin_vector(theta)
+    from cv.pipeline import s6_rifle_spin
+
+    spin = spin_vector(s6_rifle_spin.effective(theta, f0))
     state = (
         float(theta[0]),
         float(theta[1]),
@@ -365,8 +367,11 @@ def simulate(
         raise ValueError("finite ordered net-transition flight required")
     end = (float(queries[-1]) - f0) / fps
     override = None if bounce_regime_override is None else tuple(bounce_regime_override)
+    from cv.pipeline import s6_rifle_spin
+
     key = (
-        np.asarray(theta, float).tobytes(),
+        # the decoded launch (TENNIS_S6_RIFLE_SPIN / TENNIS_S6_SPIN_TIE), as measured_dynamics
+        np.asarray(s6_rifle_spin.effective(np.asarray(theta, float), f0), float).tobytes(),
         float(f0),
         float(end),
         float(fps),

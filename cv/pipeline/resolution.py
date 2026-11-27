@@ -65,6 +65,33 @@ def meets_native_tracking_minimum(size: FrameSize) -> bool:
     return size.width >= NATIVE_SIZE.width and size.height >= NATIVE_SIZE.height
 
 
+#: Source geometry refusal classes (pin-fix 2026-11-12, one predicate for ingest tiering,
+#: the upstream's source check and queue admission). ``narrow_1080``: at least 1080 rows but
+#: narrower than 1920 (1890x1080, 1080x1080); never stretched to 16:9. ``non_16x9``: a
+#: sub-1080 source whose aspect is not 16:9, so the 1920x1080 upscale would distort it.
+NARROW_1080 = "narrow_1080"
+NON_16X9 = "non_16x9"
+ASPECT_TOLERANCE = 0.01
+
+
+def is_16x9(size: FrameSize) -> bool:
+    return abs(size.width / size.height - 16 / 9) <= ASPECT_TOLERANCE * 16 / 9
+
+
+def source_geometry_refusal(size: FrameSize) -> str | None:
+    """``None`` when the native path or the 16:9 upscale path can take ``size`` as is.
+
+    A source meeting :func:`meets_native_tracking_minimum` is native. One at least 1080
+    high that does not is ``narrow_1080`` (the height-only tier used to pass it as native and
+    the upstream then refused it). A sub-1080 source must be 16:9 for the upscale
+    (``non_16x9``); its height floor stays with the ingest tier."""
+    if meets_native_tracking_minimum(size):
+        return None
+    if size.height >= NATIVE_SIZE.height:
+        return NARROW_1080
+    return None if is_16x9(size) else NON_16X9
+
+
 def resolution_status(size: FrameSize) -> str:
     return (
         "native_1080_or_better" if meets_native_tracking_minimum(size) else LEGACY_BAD_SHOULD_UPDATE

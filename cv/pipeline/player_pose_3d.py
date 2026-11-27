@@ -480,6 +480,7 @@ def document_fps(documents: list[Path]) -> float:
 
 def run(args) -> dict:
     started = time.time()
+    ground_contact = getattr(args, "ground_contact", "grounded")
     match_out = args.match_out
     portal = args.portal
     documents = portal_documents(portal)
@@ -558,6 +559,17 @@ def run(args) -> dict:
     has_camera = np.isfinite(projections).all(axis=(1, 2))
     liftable = has_camera & np.isfinite(roots).all(axis=1) & ~withheld
     rows = np.flatnonzero(liftable)
+    contact_marks = None
+    if ground_contact == "airborne":
+        from cv.pipeline import pose_ground_contact
+        from cv.pipeline.racket_path import contacts_from_documents
+
+        contact_marks = pose_ground_contact.contact_rows(
+            np.asarray([keys[i][0] for i in rows]),
+            np.asarray([keys[i][2] for i in rows]),
+            frames[rows],
+            contacts_from_documents(documents),
+        )
     lifted = pose_lift_batched.lift(
         keypoints[rows],
         confidences[rows],
@@ -570,6 +582,8 @@ def run(args) -> dict:
         stature,
         fps=args.fps or document_fps(documents),
         iterations=args.iterations,
+        ground_contact=ground_contact,
+        contact_rows=contact_marks,
     )
     joints = np.full((n, 17, 3), np.nan)
     joints[rows] = lifted["joints"]
@@ -580,6 +594,9 @@ def run(args) -> dict:
     implausible = np.zeros(n, dtype=bool)
     implausible[rows] = ~lifted["scale_plausible"]
     liftable &= ~implausible
+    airborne = np.zeros(n, dtype=bool)
+    if "airborne" in lifted:
+        airborne[rows] = lifted["airborne"]
     status = joint_status(confidences, liftable, track, frames, args.max_gap)
     joints[status == 0] = np.nan
     reproj = np.nanmedian(np.where(confidences >= CONFIDENT, reprojection, np.nan), axis=1)
@@ -590,6 +607,15 @@ def run(args) -> dict:
         "lifted_rows": int(len(rows) - implausible.sum()),
         "camera_vertical_scale_withheld": int(implausible.sum()),
         "device": lifted.get("device"),
+        "ground_contact": ground_contact,
+        **(
+            {
+                "airborne_rows": int(airborne.sum()),
+                "airborne_segments": lifted.get("airborne_segments"),
+            }
+            if ground_contact == "airborne"
+            else {}
+        ),
         "loss_history": lifted.get("loss_history"),
         "raw_vertical_scale_by_track": lifted.get("raw_scales"),
         "vertical_scale_by_track": {
@@ -625,6 +651,7 @@ def run(args) -> dict:
         vertical_scale=np.round(vertical_scale, 3).astype(np.float32),
         reprojection_px=pack(reprojection, KEYPOINT_SCALE),
         scales=np.asarray([KEYPOINT_SCALE, JOINT_SCALE]),
+        **({"airborne": airborne} if ground_contact == "airborne" else {}),
     )
     temporary.replace(npz_path)
     present = status > 0
@@ -660,6 +687,7 @@ def run(args) -> dict:
             "root_window": args.root_window,
             "max_gap": args.max_gap,
             "lift": "pose_lift_batched local-camera stature-calibrated temporal fit",
+            "ground_contact": ground_contact,
             "iterations": args.iterations,
         },
         "windows": {clip: list(window) for clip, window in windows.items()},
@@ -726,6 +754,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-gap", type=int, default=8)
     p.add_argument("--iterations", type=int, default=400)
     p.add_argument("--fps", type=float, default=None, help="default: the documents' native fps")
+    p.add_argument(
+        "--ground-contact",
+        choices=("grounded", "airborne"),
+        default=os.environ.get("TENNIS_PLAYER_POSE_GROUND_CONTACT", "grounded"),
+        help="grounded (default, the pin) or airborne: lift serve/overhead jumps off the court "
+        "around the documents' high contacts (pose_ground_contact)",
+    )
     p.add_argument("--fill-documents", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--verbose", action="store_true")
     return p

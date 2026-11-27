@@ -1518,7 +1518,7 @@ def write_propagated_sided_boxes(
     if camera_projections is not None:
         detections = camera_body_scale(detections, camera_projections)
     sided = sided_rows_from_tracks(track_clips(detections, fps=fps))
-    write_rows(output, sided, include_native=bool(rows and "x0_native" in rows[0]))
+    write_rows(output, sided, include_native=has_native_columns(unsided))
     res.propagate_coordinate_manifest(
         [unsided],
         output,
@@ -1537,6 +1537,21 @@ def write_propagated_sided_boxes(
         },
     )
     return output
+
+
+NATIVE_BOX_COLUMNS = ("x0_native", "y0_native", "x1_native", "y1_native")
+
+
+def has_native_columns(path: Path) -> bool:
+    """Whether the input box CSV declares native coordinates, read from its header.
+
+    A header-only input (no detections) still declares its schema; taking it from
+    the first row dropped the native columns and made downstream readers refuse an
+    empty abstention instead of reading zero boxes.
+    """
+    with Path(path).open(newline="") as handle:
+        fieldnames = csv.DictReader(handle).fieldnames or []
+    return set(NATIVE_BOX_COLUMNS) <= set(fieldnames)
 
 
 def write_rows(path: Path, rows: list[dict], *, include_native: bool = False) -> None:
@@ -1902,8 +1917,7 @@ def main() -> None:
         resolved_contacts = sum(1 for entry in ledger if entry["action"] != "none")
         if args.contact_ledger is not None:
             write_contact_ledger(args.contact_ledger, ledger)
-    include_native = bool(rows and "x0_native" in rows[0])
-    write_rows(args.output, output, include_native=include_native)
+    write_rows(args.output, output, include_native=has_native_columns(args.boxes))
     exported_tracks = None
     names = {}
     if (
@@ -2065,7 +2079,7 @@ def main() -> None:
             "contacts_resolved": resolved_contacts,
             "stitch_boundary_reconciliation": track_boundary_records(tracked or {}),
             "box_coordinate_space": (
-                "native" if rows and "x0_native" in rows[0] else "legacy_artifact"
+                "native" if has_native_columns(args.boxes) else "legacy_artifact"
             ),
             "abstained": not output,
             "abstention_reasons": (

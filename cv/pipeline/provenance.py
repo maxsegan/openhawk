@@ -81,6 +81,50 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_hash_cache_after_fork)
 
 
+#: ``TENNIS_HASH_SHARED_CACHE=DIR`` (throughput only, identical digests; default off): digests of
+#: settled files of at least ``_SHARED_MIN_BYTES`` are also kept in DIR, keyed by the same full
+#: identity as the process cache (path, device, inode, size, mtime, links, ctime), so the
+#: attempt-worker processes of one S6 step do not each re-read the multi-GB source video over
+#: NFS (``s6_broadcast_backend._producer_bindings``). Lookups still re-check the identity.
+HASH_SHARED_CACHE_SWITCH = "TENNIS_HASH_SHARED_CACHE"
+_SHARED_MIN_BYTES = 64 << 20
+
+
+def _shared_entry(identity: tuple) -> Path | None:
+    folder = os.environ.get(HASH_SHARED_CACHE_SWITCH, "").strip()
+    if not folder or identity[3] < _SHARED_MIN_BYTES:
+        return None
+    key = hashlib.sha256(json.dumps(list(identity)).encode()).hexdigest()
+    return Path(folder) / f"{key}.json"
+
+
+def _shared_lookup(identity: tuple) -> str | None:
+    entry = _shared_entry(identity)
+    if entry is None:
+        return None
+    try:
+        record = json.loads(entry.read_text())
+    except (OSError, ValueError):
+        return None
+    if record.get("identity") != list(identity):
+        return None
+    digest = record.get("sha256")
+    return digest if isinstance(digest, str) and len(digest) == 64 else None
+
+
+def _shared_store(identity: tuple, digest: str) -> None:
+    entry = _shared_entry(identity)
+    if entry is None:
+        return
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        temporary = entry.with_name(f".{entry.name}.{os.getpid()}.{threading.get_ident()}")
+        temporary.write_text(json.dumps({"identity": list(identity), "sha256": digest}))
+        os.replace(temporary, entry)
+    except OSError:
+        pass
+
+
 def _file_identity(path: Path) -> tuple:
     stat = path.stat()
     return (
@@ -170,13 +214,16 @@ def file_sha256(path: Path) -> str:
         digest = pending.result()
     else:
         try:
-            digest = _read_sha256(path, identity)
+            shared = _shared_lookup(identity)
+            digest = shared if shared is not None else _read_sha256(path, identity)
             verified = _verify_hash_identity(path, identity, digest, context="while hashing")
             with _HASH_LOCK:
                 # Filesystem timestamps can coalesce rapid same-size writes.
                 # Recently changed files remain cheap ordinary full reads until
                 # their metadata is older than the conservative clock window.
                 if time.time_ns() - verified[-1] >= _HASH_SETTLE_NS:
+                    if shared is None:
+                        _shared_store(verified, digest)
                     _HASH_CACHE[verified] = digest
                     _HASH_CACHE.move_to_end(verified)
                     limit = _HASH_CACHE_LIMIT_THREADED if hash_threads() > 1 else _HASH_CACHE_LIMIT

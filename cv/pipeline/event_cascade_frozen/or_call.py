@@ -7,17 +7,25 @@ import base64, json, os, sys, time, urllib.request, urllib.error
 from pathlib import Path
 
 def key():
-    # Public release: the key comes from the environment only (paid rollback path).
-    value = os.environ.get('OPENROUTER_API_KEY')
+    """OPENROUTER_API_KEY from the environment, read when a request is sent: never at import,
+    so importing the cascade (local tiers, evidence rendering) needs no key and never exits.
+    No other project's key file is read implicitly; export an approved borrowed key instead.
+    The model rule (no Claude, OpenAI or Gemini via OpenRouter) is enforced per call by
+    ``cv.pipeline.openrouter_guard.check_model``."""
+    value = os.environ.get('OPENROUTER_API_KEY', '').strip()
     if not value:
-        raise SystemExit('no OPENROUTER_API_KEY')
+        raise RuntimeError('no OPENROUTER_API_KEY in the environment')
     return value
 
-KEY = os.environ.get('OPENROUTER_API_KEY', '')
+
 URL = 'https://openrouter.ai/api/v1/chat/completions'
 
 
 def call(model, prompt, images, max_tokens=8000, timeout=900, extra=None, base_url=None):
+    if not base_url:
+        from cv.pipeline.openrouter_guard import check_model
+
+        check_model(model)  # owner 2026-10-21: never Claude/OpenAI via OpenRouter
     """base_url points the same request at a local OpenAI-compatible server (vLLM) instead."""
     content = [{'type': 'text', 'text': prompt}]
     for p in images:
@@ -31,7 +39,7 @@ def call(model, prompt, images, max_tokens=8000, timeout=900, extra=None, base_u
     if base_url:
         body.pop('usage', None)
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={'Authorization': f'Bearer {KEY}',
+                                 headers={'Authorization': f'Bearer {key() if not base_url else "EMPTY"}',
                                           'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())

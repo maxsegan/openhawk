@@ -18,9 +18,17 @@ that silently drops the physics tests would be worse than a slow one.
 Environment note: run `uv sync --extra cv --extra dev` first. Invoking pytest through a
 transient `uv run --with pytest` environment omits scikit-learn and joblib, which surfaces
 as import errors in ~10 unrelated test modules and looks like a broken tree.
+
+ffmpeg: tests run the pinned bundle production runs (``cv.pipeline.ffmpeg_pin``, 8.0.1), put
+first on PATH here, so a test never exercises a different build than production does. A
+session whose PATH found ``/usr/bin/ffmpeg`` 6.1.1 (systemd-run units, lane shells) failed 7
+NVDEC/source-coverage tests with "chroma_location option not found": 6.1's ``setparams`` has
+no such option. Without the bundle the PATH build is used and the session header says so.
 """
 
 from __future__ import annotations
+
+import os
 
 import os
 from pathlib import Path
@@ -35,6 +43,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="run tests marked slow (real physics optimisations; minutes, not seconds)",
     )
+
+
+def _pin_ffmpeg() -> str:
+    from cv.pipeline import ffmpeg_pin
+
+    bundle = ffmpeg_pin.local_dir()
+    if os.environ.get("TENNIS_TESTS_PATH_FFMPEG") == "1" or not ffmpeg_pin.verify(bundle):
+        return "PATH ffmpeg (pinned bundle not used)"
+    os.environ.update(ffmpeg_pin.with_pinned_path(dict(os.environ), bundle))
+    return f"pinned {bundle.name}"
+
+
+FFMPEG = _pin_ffmpeg()
+
+
+def pytest_report_header(config: pytest.Config) -> str:
+    return f"ffmpeg: {FFMPEG}"
 
 
 def pytest_configure(config: pytest.Config) -> None:

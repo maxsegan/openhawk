@@ -14,9 +14,9 @@ from typing import Any
 
 import numpy as np
 
-from cv.viz.point_overlay_video import COURT_LINES_M, COURT_WIDTH, NET_Y
+from cv.viz.point_overlay_video import COURT_LINES_M
+from cv.viz.net_overlay_geometry import singles_net_segments
 
-NET_HEIGHT_M = 0.914
 KEYPOINT_NAMES = (
     "nose",
     "left_eye",
@@ -53,9 +53,9 @@ def camera_kind(source: str, supported: bool) -> str:
 
 
 def court_segments() -> list[Segment]:
-    """Court paint on the ground plus the net-centre line, in court metres."""
+    """Ground court lines plus the sagging singles tape and its sticks, in metres."""
     segments = [((x1, y1, 0.0), (x2, y2, 0.0)) for (x1, y1), (x2, y2) in COURT_LINES_M]
-    segments.append(((0.0, NET_Y, NET_HEIGHT_M), (COURT_WIDTH, NET_Y, NET_HEIGHT_M)))
+    segments.extend(singles_net_segments())
     return segments
 
 

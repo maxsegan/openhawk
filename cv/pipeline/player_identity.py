@@ -29,12 +29,19 @@ claim so a consumer can tell a measured fact from a convention:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+from cv.pipeline import score_grammar
+
 SCHEMA = "tennis.player_identity.v1"
+# ``on`` (default since 2026-10-28): the serving row of a clip is its point's server, which
+# rotates inside a tiebreak; ``off`` reads the score grammar's game ``server`` (the published
+# anchor). Shared with ``player_names`` (its tiebreak serve placement).
+ENV_TIEBREAK_SERVER = "TENNIS_PLAYER_IDENTITY_TIEBREAK_SERVER"
 IDENTITIES = ("A", "B")
 GENDER_TOKENS = ("m", "w")
 # Surname particles, so "alcaraz_de_minaur" splits as alcaraz / de minaur.
@@ -679,6 +686,15 @@ def board_name_map(board_names: dict[int, str] | None, roster: Roster) -> dict[i
     return out
 
 
+def _server_row(row: dict) -> int | None:
+    """Board row serving a clip's point: the point's server (``score_grammar.row_point_server``,
+    rotating inside a tiebreak), or the game ``server`` when
+    ``TENNIS_PLAYER_IDENTITY_TIEBREAK_SERVER=off`` (the published reading)."""
+    if os.environ.get(ENV_TIEBREAK_SERVER, "on") != "off":
+        return score_grammar.row_point_server(row)
+    return int(row["server"]) if str(row.get("server", "")).strip() in ("1", "2") else None
+
+
 def resolve_match(
     match_id: str,
     points: list[PointAppearance],
@@ -758,9 +774,7 @@ def resolve_match(
         {
             "clip": clip,
             "near_identity": orientation[clip][0],
-            "server_row": int(by_clip[clip]["server"])
-            if str(by_clip.get(clip, {}).get("server", "")).strip() in ("1", "2")
-            else None,
+            "server_row": _server_row(by_clip[clip]),
             "serving_side": side,
         }
         for clip, side in sides.items()
@@ -833,11 +847,7 @@ def resolve_match(
                 ),
                 "serving_side": sides.get(point.clip),
                 "serving_side_source": side_sources.get(point.clip),
-                "server_row": (
-                    int(by_clip[point.clip]["server"])
-                    if str(by_clip.get(point.clip, {}).get("server", "")).strip() in ("1", "2")
-                    else None
-                ),
+                "server_row": _server_row(by_clip.get(point.clip, {})),
             }
         )
 

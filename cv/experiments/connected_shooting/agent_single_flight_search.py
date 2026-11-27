@@ -25,7 +25,7 @@ from cv.experiments.connected_shooting import (
     real_exposure_replay as exposure,
     serve_side,
 )
-from cv.pipeline import paths, provenance
+from cv.pipeline import paths, provenance, s6_contract_recovery
 from cv.validation import s6_sparse_owner_replay as replay
 
 
@@ -96,6 +96,23 @@ def server_state(
         association,
         lambda item: item["pixel_distance"],
     )
+    if not s6_contract_recovery.has_court_root(row) and s6_contract_recovery.pose_row_recovery():
+        # Default-off (TENNIS_S6_CONTRACT_RECOVERY=pose_row): a row without court coordinates
+        # cannot place the player. Unsided, another player's row would change who served, so
+        # the pose is absent; sided, another row of that side may place it.
+        if required_side is None:
+            raise ValueError("automatic player pose is absent at first post-contact picture")
+        else:
+            rooted = [item for item in rows if s6_contract_recovery.has_court_root(item)]
+            if not rooted:
+                raise ValueError(f"automatic {required_side}-side player pose is absent at contact")
+            row = serve_side.choose(
+                rooted,
+                ball_pixel,
+                image_coordinate_scale,
+                association,
+                lambda item: item["pixel_distance"],
+            )
     if (player_name is None) != (stature_m is None):
         raise ValueError("player name and stature must be supplied together")
     if stature_m is not None and (not np.isfinite(stature_m) or stature_m <= 0):

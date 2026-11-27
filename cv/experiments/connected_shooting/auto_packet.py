@@ -368,6 +368,208 @@ def automatic_events(
     return physical, ending
 
 
+#: Default-off same-type merge tolerance (milliseconds) for the automatic inventory.
+#: Unset/``off`` keeps the exact (epoch, type) collision rule only.
+SAME_TYPE_MERGE_ENV = "TENNIS_S6_SAME_TYPE_MERGE_MS"
+
+
+def same_type_merge_seconds() -> float | None:
+    """The declared same-type merge tolerance in seconds, or ``None`` when off."""
+    import os
+
+    value = os.environ.get(SAME_TYPE_MERGE_ENV, "off").strip().lower()
+    if value in {"", "off", "0"}:
+        return None
+    seconds = float(value) / 1000.0
+    if not 0.0 < seconds <= 0.25:
+        raise ValueError(f"{SAME_TYPE_MERGE_ENV} must lie in (0, 250] ms, got {value!r}")
+    return seconds
+
+
+#: Default-off admission semantics for rows a secondary detector adds (REOPEN 5,
+#: cv/experiments/events_s6_tolerance/PREREG_ADMISSION.md). ``support``: a same-type merge
+#: with one primary row keeps the primary row's status, occurrence, epoch and interval and
+#: records the secondary rows only as support, so a merge can never change scope routing
+#: (needs the merge switch). ``optional``: every surviving secondary-origin row is stamped
+#: ``occurrence_status = optional`` (an alternative hypothesis; see the prereg).
+SECONDARY_ADMISSION_ENV = "TENNIS_S6_SECONDARY_ADMISSION"
+SECONDARY_ADMISSION_MODES = ("off", "support", "optional")
+
+
+def secondary_admission() -> str:
+    import os
+
+    value = os.environ.get(SECONDARY_ADMISSION_ENV, "off").strip().lower() or "off"
+    if value not in SECONDARY_ADMISSION_MODES:
+        raise ValueError(f"{SECONDARY_ADMISSION_ENV} must be one of {SECONDARY_ADMISSION_MODES}")
+    return value
+
+
+def merge_same_type_rows(
+    physical: list[dict[str, Any]], seconds: float, *, support_only: bool = False
+) -> list[dict[str, Any]]:
+    """Collapse a secondary detector's same-type near-duplicate into one occurrence.
+
+    Two bounces (or two contacts, or two net cords) a few frames apart, one of them added
+    by a secondary detector whose union the stream carries, are one physical occurrence
+    reported twice. The exact (epoch, type) collision rule below already keeps one record
+    per occurrence; this extends it to a declared time tolerance.
+
+    Rows of one type are clustered in time with the cluster DIAMETER (first to last row)
+    bounded by ``seconds``, so merges never chain across a longer span. Only a cluster
+    holding a secondary row (``_SECONDARY``) is merged, and two primary rows are never
+    merged: a rapid volley or two close terminal bounces of the primary stream stay as
+    they are. A cluster with one primary row collapses to its stronger record (an accepted
+    claim over an abstention or orphan, then the higher automatic confidence, then the
+    earlier epoch); a cluster with two or more primary rows keeps them all and drops its
+    secondary rows; a secondary-only cluster keeps its stronger record. With
+    ``support_only`` a cluster with one primary row always keeps that primary row as it is
+    and records its secondary rows as support. The kept row's
+    epoch and interval are unchanged; the dropped rows are recorded on it. A row without a
+    native fps is never merged.
+    """
+
+    def fps(row: dict[str, Any]) -> float | None:
+        value = (row.get("automatic_location") or {}).get("fps")
+        return float(value) if value else None
+
+    def rank(row: dict[str, Any]) -> tuple:
+        accepted = row.get("status") == "predicted" and not row.get("orphan_before_preparation")
+        confidence = row.get("automatic_confidence")
+        return (not accepted, -(float(confidence) if confidence is not None else 0.0), row["frame"])
+
+    def record(row: dict[str, Any]) -> dict[str, Any]:
+        out = {
+            "frame": row["frame"],
+            "status": row.get("status"),
+            "automatic_confidence": row.get("automatic_confidence"),
+        }
+        if _SECONDARY in row:
+            out["source"] = row[_SECONDARY]
+        return out
+
+    def resolve(cluster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        secondary = [r for r in cluster if _SECONDARY in r]
+        if len(cluster) < 2 or not secondary:
+            return cluster
+        primary = [r for r in cluster if _SECONDARY not in r]
+        if len(primary) >= 2:
+            # Never decide between two primary occurrences; only the duplicates go.
+            keep, dropped = sorted(primary, key=lambda r: r["frame"])[0], secondary
+            survivors = primary
+        elif support_only and len(primary) == 1:
+            # The secondary detector corroborates the primary occurrence; it never
+            # replaces its status, epoch or interval (no scope-route change).
+            keep, dropped = primary[0], secondary
+            survivors = [keep]
+        else:
+            keep = min(cluster, key=rank)
+            dropped = [r for r in cluster if r is not keep]
+            survivors = [keep]
+        keep_index = survivors.index(keep)
+        survivors = list(survivors)
+        note = {"tolerance_seconds": seconds, "dropped": [record(r) for r in dropped]}
+        if support_only and len(primary) == 1:
+            note["admission"] = "support"
+        survivors[keep_index] = dict(keep, merged_same_type_rows=note)
+        return survivors
+
+    kept: list[dict[str, Any]] = []
+    for etype in sorted({row["event_type"] for row in physical}):
+        rows = sorted((r for r in physical if r["event_type"] == etype), key=lambda r: r["frame"])
+        cluster: list[dict[str, Any]] = []
+        for row in rows + [None]:
+            rate = fps(row) if row is not None else None
+            if (
+                row is not None
+                and cluster
+                and rate
+                and fps(cluster[0])
+                and (row["frame"] - cluster[0]["frame"]) / rate <= seconds
+            ):
+                cluster.append(row)
+                continue
+            kept.extend(resolve(cluster))
+            cluster = [row] if row is not None else []
+    return kept
+
+
+#: Default-off guard (``on``): a ground row added by a secondary detector may not make a
+#: flight between two original contacts unrepresentable when the primary stream already
+#: has a ground event there.
+SECONDARY_GROUND_GUARD_ENV = "TENNIS_S6_SECONDARY_GROUND_GUARD"
+#: Provenance keys a secondary-detector union writes on the event rows it adds.
+SECONDARY_PROVENANCE_KEYS = ("evarch_spot", "secondary_event_source")
+_SECONDARY = "_secondary_event_source"
+#: Set on a retained secondary bounce under the guard: not eligible for an out-bounce ending.
+SECONDARY_OUT_CALL_FIELD = "secondary_source_no_out_call"
+
+
+def secondary_ground_guard() -> bool:
+    import os
+
+    value = os.environ.get(SECONDARY_GROUND_GUARD_ENV, "off").strip().lower()
+    if value not in {"", "off", "on"}:
+        raise ValueError(f"{SECONDARY_GROUND_GUARD_ENV} must be on or off, got {value!r}")
+    return value == "on"
+
+
+def _mark_secondary(event: dict[str, Any], row: dict[str, Any], guard: bool) -> dict[str, Any]:
+    if guard:
+        key = next((k for k in SECONDARY_PROVENANCE_KEYS if k in row), None)
+        if key is not None:
+            event[_SECONDARY] = key
+    return event
+
+
+def guard_secondary_grounds(physical: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the primary interpretation where a secondary ground row breaks a flight.
+
+    Between two consecutive original contacts a competitive flight holds at most one
+    ground event; more than one makes the span unrepresentable (`contact_component_routing`
+    then refuses it and every later slot). When the primary rows alone hold a ground event
+    in that span, the secondary detector's extra ground rows there are dropped and recorded
+    on the first kept primary ground row. Spans the primary stream leaves empty, terminal
+    flights and contacts are untouched. A retained secondary bounce carries
+    ``SECONDARY_OUT_CALL_FIELD`` so its court reading alone cannot end the point.
+    """
+    # Every original contact bounds a span, an uncertain one included, exactly as the
+    # unsupported-span routing counts ground events "between two original contacts".
+    contacts = sorted(e["frame"] for e in physical if e["event_type"] == "contact")
+    dropped: set[int] = set()
+    notes: dict[int, list[dict[str, Any]]] = {}
+    for left, right in zip(contacts, contacts[1:]):
+        grounds = [
+            i
+            for i, e in enumerate(physical)
+            if e["event_type"] == "bounce" and left < e["frame"] < right
+        ]
+        if len(grounds) < 2:
+            continue
+        secondary = [i for i in grounds if _SECONDARY in physical[i]]
+        primary = [i for i in grounds if _SECONDARY not in physical[i]]
+        if not secondary or not primary:
+            continue
+        dropped.update(secondary)
+        notes[min(primary, key=lambda i: physical[i]["frame"])] = [
+            {"frame": physical[i]["frame"], "source": physical[i][_SECONDARY]} for i in secondary
+        ]
+    out = []
+    for i, e in enumerate(physical):
+        if i in dropped:
+            continue
+        secondary = e.get(_SECONDARY)
+        e = {k: v for k, v in e.items() if k != _SECONDARY}
+        if secondary is not None and e["event_type"] == "bounce":
+            # A secondary detector's ground row may support a flight but never end the
+            # point on its own court reading (`s6_contact_components.out_bounce_call`).
+            e[SECONDARY_OUT_CALL_FIELD] = secondary
+        if i in notes:
+            e["secondary_ground_guard"] = {"dropped": notes[i]}
+        out.append(e)
+    return out
+
+
 def automatic_event_inventory(
     document: list[dict],
     match_id: str,
@@ -493,6 +695,13 @@ def automatic_event_inventory(
             "prior accepted physical events cannot be dropped"
         )
     retain_from = window[0] if scoped or (leading and leading_physical_prefix) else first
+    guard = secondary_ground_guard()
+    merge_seconds = same_type_merge_seconds()
+    admission = secondary_admission()
+    if admission == "support" and merge_seconds is None:
+        raise ValueError(f"{SECONDARY_ADMISSION_ENV}=support needs {SAME_TYPE_MERGE_ENV}")
+    # Secondary provenance is tracked while any switch is on and stripped below.
+    track = guard or merge_seconds is not None or admission != "off"
     physical = []
     for row in selected:
         if row["event_type"] not in PHYSICAL_EVENT_TYPES:
@@ -500,11 +709,13 @@ def automatic_event_inventory(
         frame = automatic_event_epoch(row)
         if not retain_from <= frame <= end_epoch:
             continue
-        physical.append(automatic_physical_event(row, prediction_window=window))
+        physical.append(
+            _mark_secondary(automatic_physical_event(row, prediction_window=window), row, track)
+        )
     for row in orphan_rows:
         event = automatic_physical_event(row, prediction_window=window, declare_abstention=True)
         event["orphan_before_preparation"] = True
-        physical.append(event)
+        physical.append(_mark_secondary(event, row, track))
     if abstained and physical:
         # An abstention may make an occurrence inside the retained span uncertain;
         # it may never move the row the topology opens on.  So the earliest bound
@@ -519,8 +730,29 @@ def automatic_event_inventory(
                 continue
             taken.add((frame, row["event_type"]))
             physical.append(
-                automatic_physical_event(row, prediction_window=window, declare_abstention=True)
+                _mark_secondary(
+                    automatic_physical_event(
+                        row, prediction_window=window, declare_abstention=True
+                    ),
+                    row,
+                    track,
+                )
             )
+    if merge_seconds is not None:
+        physical = merge_same_type_rows(
+            physical, merge_seconds, support_only=admission == "support"
+        )
+    if admission == "optional":
+        physical = [
+            dict(e, occurrence_status="optional", secondary_admission="optional")
+            if _SECONDARY in e
+            else e
+            for e in physical
+        ]
+    if guard:
+        physical = guard_secondary_grounds(physical)
+    elif track:
+        physical = [{k: v for k, v in e.items() if k != _SECONDARY} for e in physical]
     physical.sort(key=lambda row: (row["frame"], row["event_type"], row["status"]))
     if scoped:
         unresolved = {

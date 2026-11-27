@@ -30,6 +30,10 @@ disagreement at half confidence), or ``unresolved`` (null: no score places it, o
 set's serve sides contradict the rules).
 
 ``TENNIS_PORTAL_PLAYER_NAMES=off`` skips the pass (rollback); the viewer then shows near/far.
+``TENNIS_PLAYER_IDENTITY_TIEBREAK_SERVER=off`` restores the published tiebreak server (the
+game server for every tiebreak point). ``TENNIS_PLAYER_IDENTITY_V2`` picks the policy: ``v3``
+(default) is v2's fallbacks with the guards in ``resolve`` (players-pose-20261024); ``on`` is
+the rejected v2; ``off`` restores the published rules (rollback).
 """
 
 from __future__ import annotations
@@ -40,11 +44,13 @@ import json
 import os
 import re
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
 from cv.pipeline.player_identity import (
     ASSUMED_TIEBREAK_POINTS,
+    ENV_TIEBREAK_SERVER,
     PARTICLES,
     TIEBREAK_GAMES,
     changeovers_before,
@@ -54,6 +60,13 @@ from cv.pipeline.player_identity import (
 SCHEMA = "player_names_v1"
 FILE = "PLAYER_IDENTITY.json"
 ENV = "TENNIS_PORTAL_PLAYER_NAMES"
+ENV_V2 = "TENNIS_PLAYER_IDENTITY_V2"
+# The ledger's ``server`` column is the score grammar's game server; inside a tiebreak the
+# point's server changes after the first point and then every two (``score_grammar``
+# ``_tiebreak_server``). ``on`` (default since 2026-10-24: Hawk-Eye server 96.2% -> 98.3% on 21
+# matches, point-capture board truth 11/26 -> 26/26 tiebreak serves) reads the point's
+# server there; ``off`` restores the published (game-server) reading. ``ENV_TIEBREAK_SERVER``
+# (defined in ``player_identity``) also switches player_identity's scoreboard anchor.
 METADATA = Path("match_metadata/matches.csv")
 LEDGER = "automatic_point_ledger_v1.csv"
 NET_Y_M = 23.77 / 2
@@ -72,6 +85,11 @@ MIN_SET_AGREEMENT = 0.75
 MIN_ROW_MARGIN = 3
 MAX_ROW_VIOLATION_SHARE = 0.05
 SOURCES = ("direct", "propagated", "unresolved")
+# Identity v3 guards (``TENNIS_PLAYER_IDENTITY_V2=v3``) on names that only v2's fallbacks reach:
+# the ledger server must match the board's serving dot on most compared attempts.
+SERVER_READ_WINDOW_S = (-1.0, 3.0)
+MIN_SERVER_READS = 20
+MIN_SERVER_AGREEMENT = 0.9
 
 
 def enabled(environ=None) -> bool:
@@ -158,8 +176,47 @@ def parse_sets(score: str) -> list[tuple[int, int]]:
     return sets
 
 
-def _scored(row: dict) -> bool:
+def _scored(row: dict, allow_unknown_server: bool = False) -> bool:
+    if allow_unknown_server:
+        return (
+            row.get("score_source") != "abstained"
+            and str(row.get("set_number", "")).isdigit()
+            and int(row["set_number"]) > 0
+            and all(str(row.get(k, "")).isdigit() for k in ("games_1", "games_2"))
+            and len(_completed(row)) == int(row["set_number"]) - 1
+        )
     return str(row.get("server", "")).strip() in ("1", "2") and bool(row.get("games_1"))
+
+
+def identity_policy(environ=None) -> str:
+    """``v3`` (default since 2026-10-24, players-pose-20261024 held-back check), ``on`` (the
+    rejected v2) or ``off`` (the published 2026-10-05 rules)."""
+    value = (environ or os.environ).get(ENV_V2, "v3") or "v3"
+    if value not in ("off", "on", "v3"):
+        raise SystemExit(f"{ENV_V2}={value!r}: expected off, on or v3")
+    return value
+
+
+def tiebreak_server_enabled(environ=None) -> bool:
+    return (environ or os.environ).get(ENV_TIEBREAK_SERVER, "on") != "off"
+
+
+def point_server_row(row: dict, tiebreak_server: bool = False) -> int | None:
+    """The board row serving this attempt's point (``None`` when the ledger has no server).
+
+    With ``tiebreak_server`` a 6-6 row's game server is turned into the point's server: the
+    first tiebreak point keeps it, then the serve changes every two points (the ledger's own
+    ``point_server`` column, written by the same rule, is used when present).
+    """
+    if str(row.get("server", "")).strip() not in ("1", "2"):
+        return None
+    if tiebreak_server and str(row.get("point_server", "")).strip() in ("1", "2"):
+        return int(row["point_server"])
+    server = int(row["server"])
+    if tiebreak_server and (str(row.get("games_1")), str(row.get("games_2"))) == ("6", "6"):
+        if ((_tiebreak_points(row) + 1) // 2) % 2:
+            server = 3 - server
+    return server
 
 
 def _completed(row: dict) -> list[tuple[int, int]]:
@@ -170,7 +227,74 @@ def _completed(row: dict) -> list[tuple[int, int]]:
     ]
 
 
-def row_order(ledger: list[dict], final_sets: list[tuple[int, int]]) -> dict:
+def row_violates(row: dict, final_sets: list[tuple[int, int]], order: str) -> bool:
+    """True when this decoded board score cannot occur in the metadata match under ``order``."""
+    set_index = int(row.get("set_number") or 0) - 1
+    target = [(b, a) if order == "row1_loser" else (a, b) for a, b in final_sets]
+    if not 0 <= set_index < len(target):
+        return True
+    completed = _completed(row)
+    games = (int(row["games_1"]), int(row["games_2"]))
+    bad = any(i >= len(target) or tuple(s) != target[i] for i, s in enumerate(completed))
+    return bad or games[0] > target[set_index][0] or games[1] > target[set_index][1]
+
+
+def server_indicator_agreement(
+    ledger: list[dict],
+    records: list[dict],
+    *,
+    tiebreak_server: bool = True,
+    points_only_boards: bool = False,
+) -> dict:
+    """How often the ledger's point server is the row the board itself marks as serving.
+
+    The board's serving dot is read at about one picture per second; each scored attempt
+    takes the majority dot from ``SERVER_READ_WINDOW_S`` around its start. A decode whose
+    games are a game off, or whose server is stale, disagrees here on a whole run of points,
+    and every serve vote built on that server then points the wrong way.
+    """
+    from cv.pipeline.score_grammar import board_reads_from_raw
+
+    reads = board_reads_from_raw(records, points_only_boards=points_only_boards)
+    marks = sorted(
+        (r.t, r.serving_row)
+        for r in reads
+        if r.rows is not None and getattr(r, "serving_row", None) in (1, 2)
+    )
+    low, high = SERVER_READ_WINDOW_S
+    total = agree = 0
+    by_set: dict[str, list[int]] = {}
+    per_attempt: dict[int, bool] = {}
+    for row in ledger:
+        server = point_server_row(row, tiebreak_server)
+        if server is None or not _scored(row):
+            continue
+        try:
+            start = float(row["rally_t_start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        near = Counter(mark for t, mark in marks if start + low <= t <= start + high)
+        if not near:
+            continue
+        hit = near.most_common(1)[0][0] == server
+        per_attempt[int(row["pt"])] = hit
+        total += 1
+        agree += hit
+        by_set.setdefault(str(row.get("set_number")), [0, 0])
+        by_set[str(row.get("set_number"))][0] += 1
+        by_set[str(row.get("set_number"))][1] += hit
+    return {
+        "compared": total,
+        "agree": agree,
+        "agreement": round(agree / total, 4) if total else None,
+        "sets": {k: {"compared": n, "agree": a} for k, (n, a) in sorted(by_set.items())},
+        "attempts": per_attempt,
+    }
+
+
+def row_order(
+    ledger: list[dict], final_sets: list[tuple[int, int]], *, policy_v2: bool = False
+) -> dict:
     """Which board row is the metadata winner, from the board scores the ledger decoded.
 
     Under the order "row 1 = winner" every completed set on the board must equal the metadata
@@ -180,19 +304,14 @@ def row_order(ledger: list[dict], final_sets: list[tuple[int, int]]) -> dict:
     violations = {"row1_winner": 0, "row1_loser": 0}
     checked = 0
     for row in ledger:
-        if not _scored(row):
+        if not _scored(row, policy_v2):
             continue
         set_index = int(row.get("set_number") or 0) - 1
         if not 0 <= set_index < len(final_sets):
             continue
         checked += 1
-        completed = _completed(row)
-        games = (int(row["games_1"]), int(row["games_2"]))
-        for order, flip in (("row1_winner", False), ("row1_loser", True)):
-            target = [(b, a) if flip else (a, b) for a, b in final_sets]
-            bad = any(i >= len(target) or tuple(s) != target[i] for i, s in enumerate(completed))
-            bad = bad or games[0] > target[set_index][0] or games[1] > target[set_index][1]
-            violations[order] += int(bad)
+        for order in ("row1_winner", "row1_loser"):
+            violations[order] += int(row_violates(row, final_sets, order))
     best = min(violations, key=violations.get)
     other = "row1_loser" if best == "row1_winner" else "row1_winner"
     margin = violations[other] - violations[best]
@@ -228,7 +347,7 @@ def tiebreak_lengths(score: str | None) -> dict[int, int]:
 
 
 def changeover_counts(
-    ledger: list[dict], tiebreaks: dict[int, int] | None = None
+    ledger: list[dict], tiebreaks: dict[int, int] | None = None, *, policy_v2: bool = False
 ) -> dict[int, int]:
     """attempt -> end changes before it since the start of the match (ITF rule 10).
 
@@ -238,7 +357,7 @@ def changeover_counts(
     keeps absolute counts, not parity, so two attempts can be compared ("no end change
     between them") rather than only matched mod 2.
     """
-    scored = [r for r in ledger if _scored(r)]
+    scored = [r for r in ledger if _scored(r, policy_v2)]
     # ``changeovers_before`` takes each finished tiebreak's TOTAL points and counts only the
     # changes strictly inside it (the change after its last point is the set-end change). The
     # board never shows a tiebreak's final score, so the longest score seen is the points
@@ -256,16 +375,29 @@ def changeover_counts(
         counts[int(row["pt"])] = changeovers_before(
             completed,
             games,
-            tiebreak_points=_tiebreak_points(row) if games == TIEBREAK_GAMES - 1 else 0,
+            tiebreak_points=(
+                _tiebreak_points(row)
+                if (
+                    (row["games_1"], row["games_2"]) == ("6", "6")
+                    if policy_v2
+                    else games == TIEBREAK_GAMES - 1
+                )
+                else 0
+            ),
             completed_tiebreak_points=[
-                longest.get(index + 1, ASSUMED_TIEBREAK_POINTS)
-                for index in range(len(completed))
+                longest.get(index + 1, ASSUMED_TIEBREAK_POINTS) for index in range(len(completed))
             ],
         )
     return counts
 
 
-def placements(ledger: list[dict], tiebreaks: dict[int, int] | None = None) -> dict[int, dict]:
+def placements(
+    ledger: list[dict],
+    tiebreaks: dict[int, int] | None = None,
+    *,
+    policy_v2: bool = False,
+    tiebreak_server: bool = False,
+) -> dict[int, dict]:
     """attempt -> how the changeover rules place it: end-change count, server row, source.
 
     An abstained attempt takes its point's score (same ends, same server); else the count of
@@ -273,15 +405,15 @@ def placements(ledger: list[dict], tiebreaks: dict[int, int] | None = None) -> d
     or the count 0 when it precedes a first scored attempt that is still before any change.
     """
     rows = sorted(ledger, key=lambda r: int(r["pt"]))
-    counts = changeover_counts(rows, tiebreaks)
+    counts = changeover_counts(rows, tiebreaks, policy_v2=policy_v2)
     out: dict[int, dict] = {}
     by_point: dict[str, dict] = {}
     for row in rows:
-        if _scored(row):
+        if _scored(row, policy_v2):
             pt = int(row["pt"])
             out[pt] = {
                 "changeovers": counts[pt],
-                "server_row": int(row["server"]),
+                "server_row": point_server_row(row, tiebreak_server),
                 "placed_by": "own_score",
                 "set_number": row.get("set_number"),
                 "score_row": pt,
@@ -297,8 +429,8 @@ def placements(ledger: list[dict], tiebreaks: dict[int, int] | None = None) -> d
         if sibling is not None:
             out[pt] = {**sibling, "placed_by": "same_point"}
             continue
-        before = next((r for r in reversed(rows[:index]) if _scored(r)), None)
-        after = next((r for r in rows[index + 1 :] if _scored(r)), None)
+        before = next((r for r in reversed(rows[:index]) if _scored(r, policy_v2)), None)
+        after = next((r for r in rows[index + 1 :] if _scored(r, policy_v2)), None)
         if after is None:
             continue
         a = out[int(after["pt"])]
@@ -396,22 +528,162 @@ def merge_serve_sides(*sources: dict[int, str]) -> tuple[dict[int, str], list[in
 # --------------------------------------------------------------------------- resolution
 
 
+def _name_key(value: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", value.casefold()) if c.isalpha())
+
+
+def scoreboard_row_anchor(
+    records: list[dict], players: tuple[str, str], *, points_only_boards: bool = False
+) -> dict:
+    """Reuse raw automatic reads, accepting only unambiguous paired roster names.
+
+    The score grammar orients transposed reads by each row's majority name. Count the same
+    dominant order here, rather than treating each OCR read as a distinct player identity.
+    No approximate spelling match or match-id token split can attach a name to a row.
+    """
+    from cv.pipeline.score_grammar import board_reads_from_raw, board_row_names
+
+    aliases = []
+    for name in players:
+        parts = name.split()
+        family = surname(name)
+        aliases.append({_name_key(s) for s in (name, family, parts[-1], parts[0][:1] + family)})
+    votes = Counter()
+    seen = 0
+    reads = board_reads_from_raw(records, points_only_boards=points_only_boards)
+
+    def player_index(printed):
+        key = _name_key(printed)
+        matches = [i for i, choices in enumerate(aliases) if key and key in choices]
+        return matches[0] if len(matches) == 1 else None
+
+    canonical = board_row_names(reads)
+    canonical_players = [player_index(canonical.get(i, "")) for i in (1, 2)]
+    canonical_order = (
+        ("row1_winner" if canonical_players[0] == 0 else "row1_loser")
+        if set(canonical_players) == {0, 1}
+        else None
+    )
+    for read in reads:
+        if read.rows is None:
+            continue
+        seen += 1
+        mapped = []
+        for row in read.rows:
+            mapped.append(player_index(row.name))
+        if set(mapped) == {0, 1}:
+            votes["row1_winner" if mapped[0] == 0 else "row1_loser"] += 1
+    total = sum(votes.values())
+    best, count = votes.most_common(1)[0] if votes else (None, 0)
+    confidence = count / total if total else 0.0
+    decided = total >= 10 and total >= 0.8 * seen and confidence >= 0.9 and best == canonical_order
+    return {
+        "order": best if decided else None,
+        "paired_reads": total,
+        "present_reads": seen,
+        "votes": dict(votes),
+        "confidence": round(confidence, 4) if decided else 0.0,
+    }
+
+
 def resolve(
     match_id: str,
     ledger: list[dict],
     serve_sides: dict[int, str],
     metadata: dict | None,
+    *,
+    policy_v2: bool | None = None,
+    board_records: list[dict] | None = None,
+    points_only_boards: bool = False,
+    tiebreak_server: bool | None = None,
+    guards: bool | None = None,
 ) -> dict:
-    """Match-level assignment plus per-attempt identity with evidence and source."""
+    """Match-level assignment plus per-attempt identity with evidence and source.
+
+    ``guards`` (policy v3) keeps v2's fallbacks but checks what they propagate: score rows
+    that cannot occur in the metadata match are not used under a name-read row order, the
+    decoded server must agree with the board's serving dot, and an attempt named only by a
+    fallback whose own serve side contradicts the rules is withheld instead of overridden.
+    """
+    policy = identity_policy()
+    if guards is None:
+        # An explicit ``policy_v2`` without ``guards`` asks for that rule set as such.
+        guards = policy == "v3" and policy_v2 is None
+    if policy_v2 is None:
+        policy_v2 = policy in ("on", "v3")
+    if tiebreak_server is None:
+        tiebreak_server = guards or tiebreak_server_enabled()
     report: dict = {"schema": SCHEMA, "match_id": match_id}
+    if policy_v2:
+        report["policy"] = "player_identity_v3" if guards else "player_identity_v2"
+    if tiebreak_server:
+        report["tiebreak_point_server"] = True
     roster = roster_from_match_id(match_id)
     names = (metadata["winner_name"], metadata["loser_name"]) if metadata else None
     report["metadata"] = (
         {"winner": names[0], "loser": names[1], "score": metadata.get("score")} if names else None
     )
     report["roster_from_match_id"] = list(roster.names) if roster.names else None
-    order = row_order(ledger, parse_sets(metadata["score"])) if metadata else {"order": None}
+    order = (
+        row_order(ledger, parse_sets(metadata["score"]), policy_v2=policy_v2)
+        if metadata
+        else {"order": None}
+    )
+    # v3 loads the reads for every match (server check) but, like v2, only reads names
+    # where the score abstained.
+    if policy_v2 and names and board_records and not (guards and order.get("order")):
+        observed_order = scoreboard_row_anchor(
+            board_records, names, points_only_boards=points_only_boards
+        )
+        report["scoreboard_name_anchor"] = observed_order
+        if not order.get("order") and observed_order["order"]:
+            order = {
+                **order,
+                "order": observed_order["order"],
+                "confidence": observed_order["confidence"],
+                "source": "scoreboard_names",
+            }
+        elif observed_order["order"] and order.get("order") != observed_order["order"]:
+            # Two strong automatic witnesses disagree: never silently pick the names.
+            order = {
+                **order,
+                "order": None,
+                "confidence": 0.0,
+                "source": "scoreboard_name_score_conflict",
+            }
     report["row_anchor"] = order
+    fallback_order = order.get("source") == "scoreboard_names"
+    if guards and fallback_order:
+        # The names fixed the rows, not the games: a board score that cannot occur in the
+        # metadata match under that order would place its attempt at the wrong ends.
+        final_sets = parse_sets(metadata["score"])
+        kept = []
+        for row in ledger:
+            if _scored(row, True) and row_violates(row, final_sets, order["order"]):
+                row = {**row, "server": "", "games_1": "", "games_2": "", "set_number": ""}
+                row["score_source"] = "abstained"
+            kept.append(row)
+        report["score_rows_withheld"] = sum(a is not b for a, b in zip(ledger, kept))
+        ledger = kept
+    indicator_ok = True
+    indicator_by_pt: dict[int, bool] = {}
+    if guards:
+        indicator = (
+            server_indicator_agreement(
+                ledger,
+                board_records,
+                tiebreak_server=tiebreak_server,
+                points_only_boards=points_only_boards,
+            )
+            if board_records
+            else {"compared": 0, "agreement": None}
+        )
+        indicator_ok = (
+            indicator["compared"] >= MIN_SERVER_READS
+            and indicator["agreement"] >= MIN_SERVER_AGREEMENT
+        )
+        indicator_by_pt = indicator.pop("attempts", {})
+        report["server_indicator"] = {**indicator, "trusted": indicator_ok}
     row_names: dict[int, str] = {}
     if names and order.get("order"):
         winner_row = 1 if order["order"] == "row1_winner" else 2
@@ -423,24 +695,47 @@ def resolve(
     report["row_names"] = {str(k): v for k, v in row_names.items()} or None
     report["row_labels"] = {str(k): v for k, v in labels.items()} or None
 
-    placed = placements(ledger, tiebreak_lengths(metadata.get("score")) if metadata else None)
+    placed = placements(
+        ledger,
+        tiebreak_lengths(metadata.get("score")) if metadata else None,
+        policy_v2=policy_v2,
+        tiebreak_server=tiebreak_server,
+    )
     # One bit for the match: did row 1 start the match at the near end?
     votes = Counter()
     set_votes: dict[str, Counter] = {}
+    set_games: dict[str, set] = {}
+    by_pt = {int(r["pt"]): r for r in ledger}
     near_seen = 0
     for pt, side in serve_sides.items():
         place = placed.get(pt)
-        if place is None or place["placed_by"] != "own_score":
+        if place is None or place["placed_by"] != "own_score" or not place.get("server_row"):
             continue
         row1_near_now = (place["server_row"] == 1) == (side == "near")
         bit = bool(row1_near_now) ^ bool(place["changeovers"] % 2)
         votes[bit] += 1
         set_votes.setdefault(str(place.get("set_number")), Counter())[bit] += 1
+        row = by_pt[pt]
+        set_games.setdefault(str(place.get("set_number")), set()).add(
+            (row["games_1"], row["games_2"])
+        )
         near_seen += side == "near"
     total = votes[True] + votes[False]
     start = votes[True] >= votes[False]
     agreement = round(max(votes[True], votes[False]) / total, 4) if total else 0.0
     side_decided = total >= MIN_SIDE_VOTES and agreement >= MIN_SIDE_AGREEMENT
+    local_anchors = {}
+    if policy_v2 and not side_decided:
+        for number, counter in set_votes.items() if indicator_ok else ():
+            count = sum(counter.values())
+            bit, majority = counter.most_common(1)[0]
+            if count >= 6 and majority / count >= 0.9 and len(set_games[number]) >= 2:
+                local_anchors[number] = {
+                    "start": bit,
+                    "agreement": majority / count,
+                    "votes": count,
+                }
+        report["set_side_anchors"] = local_anchors
     sets = {}
     conflicting_sets = set()
     for number, counter in sorted(set_votes.items()):
@@ -462,11 +757,14 @@ def resolve(
         "sets": sets,
     }
     failures = []
+    untrusted_rows = guards and fallback_order and not indicator_ok
+    if untrusted_rows:
+        failures.append("decoded server disagrees with the board's serving indicator")
     if not names:
         failures.append("match not in metadata")
     elif not order.get("order"):
         failures.append("board scores do not settle which row is the metadata winner")
-    if not side_decided:
+    if not side_decided and not local_anchors:
         failures.append(
             f"serve sides do not settle the ends ({total} votes, agreement {agreement})"
         )
@@ -493,17 +791,28 @@ def resolve(
             "placed_by": place["placed_by"] if place else None,
             "disagreement": False,
         }
-        if place and row_names and place.get("server_row"):
+        if place and row_names and place.get("server_row") and not untrusted_rows:
             entry["server"] = row_names[place["server_row"]]
         if failures:
             entry["reason"] = "; ".join(failures)
         elif place is None:
             entry["reason"] = "no decoded score places this attempt between end changes"
         elif str(place.get("set_number")) in conflicting_sets:
-            entry["set_conflict"] = True
-            entry["reason"] = "this set's serve sides contradict the match end-change assignment"
-        else:
-            row1_near = start ^ bool(place["changeovers"] % 2)
+            # A local anchor is allowed only when the match anchor abstained. Existing
+            # accepted match assignments retain their per-set conflict veto unchanged.
+            if str(place.get("set_number")) not in local_anchors:
+                entry["set_conflict"] = True
+                entry["reason"] = (
+                    "this set's serve sides contradict the match end-change assignment"
+                )
+        if not failures and place is not None and not entry.get("set_conflict"):
+            local = local_anchors.get(str(place.get("set_number")))
+            if not side_decided and local is None:
+                entry["reason"] = "no strong serve-side anchor for this set"
+                attempts[str(pt)] = entry
+                continue
+            chosen_start = local["start"] if local else start
+            row1_near = chosen_start ^ bool(place["changeovers"] % 2)
             near_row = 1 if row1_near else 2
             expected = None
             if place.get("server_row"):
@@ -515,7 +824,32 @@ def resolve(
                 serve_side_expected=expected,
             )
             disagree = observed is not None and expected is not None and observed != expected
-            direct = observed is not None and place["placed_by"] == "own_score" and not disagree
+            # The attempt's own board dot names the other server: its score is stale or a game
+            # off, so the fallback would place it at the wrong ends.
+            stale = (
+                indicator_by_pt.get(int(place["score_row"])) is False
+                if isinstance(place["score_row"], int)
+                else False
+            )
+            if guards and (local or fallback_order) and stale:
+                entry["reason"] = "the board's serving dot contradicts this attempt's server"
+                entry["server"] = None
+                attempts[str(pt)] = entry
+                continue
+            if guards and disagree and (local or fallback_order):
+                entry["reason"] = (
+                    "observed serve side contradicts a fallback-only placement; withheld"
+                )
+                entry["disagreement"] = True
+                entry["server"] = None
+                attempts[str(pt)] = entry
+                continue
+            direct = (
+                observed is not None
+                and expected is not None
+                and place["placed_by"] == "own_score"
+                and not disagree
+            )
             factor = 1.0 if direct else max(place["score_confidence"], 0.5)
             if place["placed_by"] in ("scored_neighbours", "before_first_change"):
                 factor *= 0.9
@@ -533,8 +867,18 @@ def resolve(
                 near_label=labels[near_row],
                 far_label=labels[3 - near_row],
                 server_side=expected,
-                confidence=round(match_confidence * factor, 4),
+                confidence=round(
+                    (
+                        order.get("confidence", 0.0) * local["agreement"]
+                        if local
+                        else match_confidence
+                    )
+                    * factor,
+                    4,
+                ),
             )
+            if local:
+                entry["side_anchor_scope"] = "set"
         attempts[str(pt)] = entry
     report["attempts"] = attempts
     report["counts"] = summary_counts(attempts)
@@ -560,6 +904,11 @@ def summary_counts(attempts: dict) -> dict:
 def summary(report: dict) -> dict:
     """The compact match view OUTCOMES and the receipt carry."""
     return {
+        **{
+            k: report[k]
+            for k in ("policy", "set_side_anchors", "scoreboard_name_anchor")
+            if k in report
+        },
         "file": FILE,
         "schema": SCHEMA,
         "status": report["status"],
@@ -594,6 +943,7 @@ def identity_record(entry: dict | None) -> dict:
         "disagreement",
         "set_conflict",
         "reason",
+        "side_anchor_scope",
     )
     return {k: entry[k] for k in keep if k in entry}
 
@@ -660,13 +1010,44 @@ def decide(
     sides, conflicts = merge_serve_sides(
         serve_sides_from_documents(documents), serve_sides_from_result(result)
     )
-    report = resolve(match_id, read_ledger(ledger_path), sides, metadata_row(match_id, metadata_path))
+    ledger = read_ledger(ledger_path)
+    metadata = metadata_row(match_id, metadata_path)
+    policy = identity_policy()
+    policy_v2 = policy in ("on", "v3")
+    reads_path = ledger_path.parent / "vlm_reads.jsonl"
+    records = None
+    points_only_boards = False
+    # v3 compares the decoded server with the board's dot whenever a fallback may name.
+    if (
+        policy_v2
+        and metadata
+        and (
+            policy == "v3"
+            or not row_order(ledger, parse_sets(metadata["score"]), policy_v2=True)["order"]
+        )
+        and reads_path.is_file()
+    ):
+        records = [json.loads(line) for line in reads_path.read_text().splitlines() if line.strip()]
+        state_path = ledger_path.parent / "score_state_v1.json"
+        if state_path.is_file():
+            points_only_boards = bool(json.loads(state_path.read_text()).get("points_only_boards"))
+    report = resolve(
+        match_id,
+        ledger,
+        sides,
+        metadata,
+        policy_v2=policy_v2,
+        board_records=records,
+        points_only_boards=points_only_boards,
+        guards=policy == "v3",
+    )
     report["serve_side_conflicts"] = conflicts
     report["inputs"] = {
         "ledger": str(ledger_path),
         "metadata": str(metadata_path),
         "serve_sides": "portal document serve contacts + MATCH_RESULT accepted serve flights",
         "portal_documents": len(documents),
+        **({"scoreboard_name_reads": str(reads_path)} if records is not None else {}),
     }
     report["built"] = time.time()
     return report

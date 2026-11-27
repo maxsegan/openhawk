@@ -188,6 +188,9 @@ def serve() -> None:
     if loaded := identity_modules():
         sys.stderr.write(f"preload loaded implementation modules {loaded[:5]}: not serving\n")
         sys.exit(3)
+    from cv.pipeline import numeric_profile
+
+    numeric_profile.verify()  # TENNIS_NUMERIC_PROFILE: the fits it forks run the pinned paths
     from cv.pipeline import paths, provenance
 
     # Every stage records the checkout's git identity: once here, inherited by each child.

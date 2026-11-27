@@ -125,6 +125,10 @@ def lift(
     fps: float = 50.0,
     iterations: int = 400,
     device: str | None = None,
+    temporal_weight: float = 1.0,
+    forward_prior: bool = True,
+    ground_contact: str = "grounded",
+    contact_rows: np.ndarray | None = None,
 ) -> dict:
     """Lift N rows (all tracks of a match) together.
 
@@ -132,7 +136,17 @@ def lift(
     projections (N,3,4), track (N,) int id per (clip, side) run source, frames (N,) native frame,
     forward_y (N,) +1 when the net is toward +y from this player (near side), else -1.
     Returns joints (N,17,3) court metres, reprojection_px (N,17), vertical_scale (N,).
+    ``temporal_weight`` scales the frame-to-frame smoothness terms (0 = none) and
+    ``forward_prior=False`` drops the toward-the-net prior; both are for experiments (the racket
+    impact v2 lane measures what they do to wrist speed) and default to the production fit.
+    ``ground_contact="airborne"`` (default ``"grounded"``) applies
+    :mod:`cv.pipeline.pose_ground_contact` after the solve: around each row flagged in
+    ``contact_rows`` (the player's high contacts), rows whose observed ankles show a supported
+    jump are moved along their camera ray off the court (pixel-invariant); every other row is
+    unchanged.
     """
+    if ground_contact not in ("grounded", "airborne"):
+        raise ValueError(f"ground_contact={ground_contact!r}: expected grounded or airborne")
     import torch
 
     n = len(keypoints)
@@ -260,14 +274,15 @@ def lift(
         loss = loss + ((torch.relu(shoulder_c[:, 2] - o[:, nose, 2]) / 0.03) ** 2).sum()
         loss = loss + ((torch.relu(-o[:, :, 2]) / 0.02) ** 2).sum()
         # Forward prior: elbows, wrists and knees in front of the hip centre (toward the net).
-        ahead = (o[:, fwd, 1] - hip_c[:, None, 1]) * forward[:, None]
-        loss = loss + ((torch.relu(-ahead) / 0.25) ** 2).sum()
-        if len(middle):
+        if forward_prior:
+            ahead = (o[:, fwd, 1] - hip_c[:, None, 1]) * forward[:, None]
+            loss = loss + ((torch.relu(-ahead) / 0.25) ** 2).sum()
+        if len(middle) and temporal_weight:
             acc = o[mid_t + 1] - 2 * o[mid_t] + o[mid_t - 1]
-            loss = loss + ((acc / sigma_acc) ** 2).sum()
-        if len(first_diff):
+            loss = loss + temporal_weight * ((acc / sigma_acc) ** 2).sum()
+        if len(first_diff) and temporal_weight:
             vel = o[fd_t] - o[fd_t - 1]
-            loss = loss + ((vel / sigma_vel) ** 2).sum()
+            loss = loss + temporal_weight * ((vel / sigma_vel) ** 2).sum()
         # Per-row prior on the track's refinement, so a long track is not freer than a short one.
         loss = loss + (track_rows * (log_scale_of() / 0.10) ** 2).sum()
         return loss / n
@@ -289,6 +304,23 @@ def lift(
         refined = torch.exp(log_scale_of()).cpu().numpy()
         reprojection = (projected - off_t).norm(dim=-1).cpu().numpy()
         local = o.cpu().numpy().astype(float)
+    contact = None
+    if ground_contact == "airborne":
+        from cv.pipeline import pose_ground_contact
+
+        final_jac = jac.copy()
+        final_jac[:, :, 2] *= refined[track_index][:, None]
+        contact = pose_ground_contact.detect(
+            final_jac,
+            offsets,
+            conf,
+            roots.astype(float),
+            np.asarray(track),
+            frame_np,
+            fps,
+            np.zeros(n, dtype=bool) if contact_rows is None else np.asarray(contact_rows, bool),
+        )
+        local, _ = pose_ground_contact.lift_airborne(local, roots.astype(float), contact)
     joints = local.copy()
     joints[:, :, 0] += roots[:, 0:1]
     joints[:, :, 1] += roots[:, 1:2]
@@ -304,6 +336,16 @@ def lift(
         "raw_scales": {int(t): round(float(v), 3) for t, v in raw_scales.items()},
         "loss_history": history,
         "device": str(device),
+        "ground_contact": ground_contact,
+        **(
+            {
+                "airborne": contact["airborne"],
+                "airborne_segments": contact["segments"],
+                "ground_contact_parameters": contact["parameters"],
+            }
+            if contact is not None
+            else {}
+        ),
     }
 
 

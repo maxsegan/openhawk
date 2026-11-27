@@ -48,10 +48,13 @@ let playhead = { t: 0, playing: false, speed: 1.0 };
 let metric = 'speed';           // speed | height | spin
 let overlays = {
   apex: true, netclear: true, reach: false, spin: true, missing: true, players: true,
-  skeletons: true, family: true, besteffort: true,
+  skeletons: true, family: true, besteffort: true, racket: true,
 };
 // Optional best-effort tier layer (data/best_effort.json, best_effort_tier_v1); null when absent.
 let bestEffortLayer = null;
+// Optional data-version layer (Core.dataVersionLayerUrl, cv.pipeline.data_version): pipeline
+// version and known-issue flags per flight; null when absent.
+let dataVersionLayer = null;
 const DEFAULT_COURT = { width: 10.97, singles_inset: 1.37 };
 const DEFAULT_SINGLES_NET = Core.singlesNetGeometry(
   DEFAULT_COURT.width,
@@ -231,7 +234,7 @@ function buildNet(W, netY, singlesInset) {
   const geometry = Core.singlesNetGeometry(W, singlesInset);
   const { xMin, xMax } = geometry;
   netHeightFn = Core.makeSinglesNetHeightFn(W, singlesInset, centerH, postH);
-  const xs = [xMin, (xMin + xMax) / 2, xMax];
+  const xs = Array.from({ length: 41 }, (_, i) => xMin + geometry.width * i / 40);
   const tape = [];
   for (const x of xs) {
     const h = netHeightFn(x);
@@ -547,6 +550,60 @@ function buildContacts() {
     let lab = `${c.z.toFixed(2)} m`;
     if (c.speed_out !== null) lab += ` · ${c.speed_out.toFixed(0)} m/s*`;
     addLabel(V(c.x, c.y, c.z + 0.25), lab, 'lab-contact ' + cls, c.t);
+  }
+}
+
+// Racket-head path per contact: a thin tube through the fitted head (colour by the path class:
+// topspin warm, slice cool, flat grey, serve violet; opacity by the record's confidence), its
+// spread as faint spheres every third frame, and the head at the contact. Revealed with the
+// contact in follow mode. The label carries the confidence and, plainly, the spin range.
+function buildRacketPaths() {
+  if (!overlays.racket || !doc.racket_paths) return;
+  const colours = { topspin: 0xff8a3d, slice: 0x3db8ff, flat: 0xb8bcc6, serve: 0xb07cff };
+  const opacity = { high: 0.9, medium: 0.6, low: 0.35 };
+  for (const path of doc.racket_paths) {
+    const pts = (path.xyz_m || []).map(([x, y, z]) => V(x, y, z));
+    if (pts.length < 2) continue;
+    // the fitted path sampled densely (v2) draws the smooth swing; per-frame points keep the spread
+    const line = ((path.path_dense || {}).xyz_m || []).map(([x, y, z]) => V(x, y, z));
+    const rawLabel = (path.path_class || {}).label || 'flat';
+    const label = rawLabel.startsWith('uncertain') ? 'flat' : rawLabel;
+    const colour = colours[label] || colours.flat;
+    const conf = (path.confidence || {}).label || null;
+    const contact = (doc.contacts || []).reduce((best, c) => (
+      c.frame != null && (!best || Math.abs(c.frame - path.contact_frame) < Math.abs(best.frame - path.contact_frame)) ? c : best), null);
+    const t = contact ? contact.t : null;
+    const curve = new THREE.CatmullRomCurve3(line.length > 1 ? line : pts);
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(pts.length * 4, line.length), 0.012, 6, false),
+      new THREE.MeshStandardMaterial({ color: colour, emissive: colour, emissiveIntensity: 0.4, transparent: true, opacity: opacity[conf] || 0.85 }));
+    dynamicGroup.add(tube);
+    const mats = [tube.material];
+    (path.sd_m || []).forEach((sd, index) => {
+      if (index % 3 !== 0) return;
+      const r = Math.min(0.25, Math.max(0.01, Math.hypot(...sd)));
+      const blob = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8),
+        new THREE.MeshBasicMaterial({ color: colour, transparent: true, opacity: 0.08, depthWrite: false }));
+      blob.position.copy(pts[index]);
+      dynamicGroup.add(blob);
+      mats.push(blob.material);
+    });
+    const centre = (path.frames || []).reduce((best, f, index) => (
+      Math.abs(f - path.contact_frame) < Math.abs(path.frames[best] - path.contact_frame) ? index : best), 0);
+    const head = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.012, 8, 24),
+      new THREE.MeshStandardMaterial({ color: colour, emissive: colour, emissiveIntensity: 0.6 }));
+    head.position.copy(pts[centre]);
+    dynamicGroup.add(head);
+    mats.push(head.material);
+    if (t !== null) {
+      regMark(t, mats);
+      const speed = path.peak_speed_mps != null ? ` · ${path.peak_speed_mps.toFixed(0)} m/s*` : '';
+      const serve = path.serve_swing ? ` · ${path.serve_swing.type}` : '';
+      const confText = conf ? ` · ${conf} confidence` : '';
+      addLabel(pts[centre].clone().add(V(0, 0, 0.2)), `${rawLabel}${serve}${speed}${confText}`, 'lab-contact', t);
+      if (path.spin_range && path.spin_range.label !== 'narrow') {
+        addLabel(pts[centre].clone().add(V(0, 0, 0.42)), path.spin_range.text, 'lab-contact', t);
+      }
+    }
   }
 }
 
@@ -1550,7 +1607,7 @@ function buildPieceJoins() {
     const at = join.end.x != null ? join.end : join.start;
     if (at.x == null) continue;
     addLabel(V(at.x, at.y, at.z + 0.45),
-      `JOIN · piece ${join.from_piece + 1} → ${join.to_piece + 1} · not connected`, 'lab-join', at.t);
+      `JOIN · piece ${Core.pieceLabel(join.from_piece)} → ${Core.pieceLabel(join.to_piece)} · not connected`, 'lab-join', at.t);
   }
 }
 
@@ -1570,7 +1627,26 @@ async function fetchPoseLayer(file) {
   return poseLayers.get(file);
 }
 
+// Racket path around each contact (racket_path_layer_v1, data/racket/<clip>.json.gz; product
+// step cv/pipeline/racket_path.py): the fitted 3D racket-head path at native frames, with sd.
+// Optional like pose; the caveat (motion along the line of sight unobserved) travels with it.
+async function attachRacketLayer(source) {
+  const binding = source && source.racket_layer;
+  if (!binding || !binding.file) return source;
+  try {
+    const layer = await fetchPoseLayer(binding.file);
+    const [lo, hi] = source.frame_range || [-Infinity, Infinity];
+    source.racket_paths = (layer.paths || []).filter((p) => p.contact_frame >= lo && p.contact_frame <= hi);
+    source.racket_caveat = binding.caveat || null;
+  } catch (error) {
+    console.warn(error);
+    source.racket_caveat = `Racket path layer unavailable (${error.message}).`;
+  }
+  return source;
+}
+
 async function attachPoseLayer(source) {
+  await attachRacketLayer(source);
   const binding = source && source.pose_layer;
   if (!binding || !binding.file) return source;
   try {
@@ -1627,11 +1703,13 @@ async function loadPoint(entryOrFile, requestedComponent = null) {
   const available = spans.filter((span) => span.available);
   // Several pieces open together (owner 2026-10-05); one piece still opens on its own.
   if (available.length > 1) {
-    const flights = available.reduce((total, span) => total + (span.local_to_original?.flights?.length || 0), 0);
+    // A split child redraws one flight of its parent, so flights are counted once.
+    const flights = new Set(available.flatMap((span) => span.local_to_original?.flights || [])).size;
     picker.insertBefore(new Option(`All ${available.length} pieces together · ${flights} flights`, 'all'), picker.firstChild);
   }
   for (const span of spans) {
-    const option = new Option(`Frames ${span.startFrame}–${span.endFrame}${span.available ? '' : ' · no fitted output'}`, String(span.component_index));
+    const split = span.split_fallback === true ? ` · flight ${span.split_original_flight_index + 1} refit alone` : '';
+    const option = new Option(`Frames ${span.startFrame}–${span.endFrame}${split}${span.available ? '' : ' · no fitted output'}`, span.key);
     option.disabled = !span.available;
     picker.add(option);
   }
@@ -1643,9 +1721,9 @@ async function loadPoint(entryOrFile, requestedComponent = null) {
   if (spans.length) {
     const requested = requestedComponent;
     const initial = requested === 'overview' ? null
-      : spans.find((span) => String(span.component_index) === requested && span.available)
+      : spans.find((span) => span.key === requested && span.available)
         || (available.length > 1 ? 'all' : available[0]);
-    await loadSupportedSpan(initial === 'all' ? 'all' : (initial ? String(initial.component_index) : ''));
+    await loadSupportedSpan(initial === 'all' ? 'all' : (initial ? initial.key : ''));
     return;
   }
 }
@@ -1670,14 +1748,14 @@ async function loadSupportedSpan(value) {
       view = Core.allPiecesView(source, pieces);
       selected = 'all';
     } else if (value !== '') {
-      const bound = Core.supportedSpans(source).find((span) => String(span.component_index) === value && span.available);
+      const bound = Core.supportedSpans(source).find((span) => span.key === value && span.available);
       if (!bound) throw new Error('Unknown span for this original attempt');
       const response = await fetch('data/' + bound.file);
       if (!response.ok) throw new Error('Failed to load the bound supported span');
       const child = await attachPoseLayer(await response.json());
       if (!current()) return;
       view = Core.componentView(source, bound, child);
-      selected = bound.component_index;
+      selected = bound.key;
     }
     if (!current()) return;
     selectedSpan = selected;
@@ -1798,6 +1876,7 @@ function rebuild() {
   buildPieceJoins();
   buildBounces();
   buildContacts();
+  buildRacketPaths();
   buildNetCollisions();
   buildApexes();
   buildNetClearance();
@@ -1896,6 +1975,21 @@ function fillSidePanel() {
   const familyRange = Array.isArray(family.depth_y_range_m)
     ? `${family.depth_y_range_m[0].toFixed(1)}–${family.depth_y_range_m[1].toFixed(1)} m`
     : 'none';
+  // Known issues (data-version layer): per-flight flags and the match's version line.
+  const issueWords = { affected: 'open issue', cured: 'cured', exposed: 'under investigation' };
+  const issueFlags = (startFrame) => {
+    const flags = Object.entries(Core.flightIssues(dataVersionLayer, doc, startFrame));
+    return flags.length ? ` · <b class="${flags.some(([, s]) => s === 'affected') ? 'warn' : ''}">${flags
+      .map(([id, s]) => `${(dataVersionLayer.issues[id] || {}).title || id} (${issueWords[s] || s})`).join('; ')}</b>` : '';
+  };
+  const versionRow = () => {
+    if (!dataVersionLayer) return '';
+    const v = dataVersionLayer.version || {};
+    const issues = Core.matchIssues(dataVersionLayer).map(([id, issue]) =>
+      `<span class="${issue.status === 'affected' ? 'warn' : 'muted'}">${issue.title} (${issueWords[issue.status] || issue.status}${issue.applies_to === 'all_fitted_flights' ? ', every fitted flight' : ''})</span>`);
+    return `<div class="row muted">pipeline version <code>${v.key}</code>${v.label ? ` · ${v.label}` : ''}${dataVersionLayer.superseded_by ? ' · <b class="warn">superseded by a newer run</b>' : ''}</div>
+      ${issues.length ? `<div class="row">known issues: ${issues.join(' · ')}</div>` : ''}`;
+  };
   meta.innerHTML = `
     <div class="row"><b>${doc.match} · point ${doc.point ?? doc.clip}${shot ? ` · shot ${shot.shot_index + 1}` : ''}</b></div>
     ${shot ? `<div class="row">frames ${shot.start_frame}–${shot.end_frame} · ${shot.start_side} to ${shot.end_side}${shot.terminal ? ' · terminal' : ''}</div>` : ''}
@@ -1909,8 +2003,9 @@ function fillSidePanel() {
       · ${reconstruction.counts}
       · rung ${doc.per_flight.rung}${doc.per_flight.gaps.length ? ` · ${doc.per_flight.gaps.length} gap(s)` : ''}</div>
       ${doc.fit_only_bounce_rules ? `<div class="row warn"><b>${doc.fit_only_bounce_rules.note}</b>: ${doc.fit_only_bounce_rules.demoted_flights.length} flight(s) moved to best effort (orange); path past a validated end drawn grey as modelled continuation (${doc.fit_only_bounce_rules.continuation_frames} states)</div>` : ''}
-      ${doc.per_flight.flights.map((row) => `<div class="row ${row.accepted ? 'muted' : 'warn'}">flight ${row.flight_index + 1}${Number.isInteger(row.piece) ? ` · piece ${row.piece + 1}` : ''} (${row.role}) f${row.start_frame}–${row.end_frame}: ${row.accepted ? 'accepted' : row.failures.join(', ')}</div>`).join('')}` : ''}
-    ${doc.piece_joins ? `<div class="row warn">${doc.all_pieces.length} pieces drawn together · ${doc.piece_joins.map((join) => `join f${join.end.frame}→f${join.start.frame} (piece ${join.from_piece + 1}→${join.to_piece + 1})`).join(' · ') || 'no join inside the drawn frames'}${doc.piece_overlap_frames ? ` · ${doc.piece_overlap_frames} frame(s) fitted by two pieces show the earlier piece` : ''}</div>` : ''}
+      ${doc.per_flight.flights.map((row) => `<div class="row ${row.accepted ? 'muted' : 'warn'}">flight ${row.flight_index + 1}${row.piece != null ? ` · piece ${Core.pieceLabel(row.piece)}` : ''} (${row.role}) f${row.start_frame}–${row.end_frame}: ${row.accepted ? 'accepted' : row.failures.join(', ')}${issueFlags(row.start_frame)}</div>`).join('')}` : ''}
+    ${versionRow()}
+    ${doc.piece_joins ? `<div class="row warn">${doc.all_pieces.length} pieces drawn together · ${doc.piece_joins.map((join) => `join f${join.end.frame}→f${join.start.frame} (piece ${Core.pieceLabel(join.from_piece)}→${Core.pieceLabel(join.to_piece)})`).join(' · ') || 'no join inside the drawn frames'}${doc.piece_overlap_frames ? ` · ${doc.piece_overlap_frames} frame(s) fitted by two pieces show the earlier piece` : ''}</div>` : ''}
     ${doc.topology && doc.topology.summary ? `<div class="row muted">${doc.topology.summary}</div>` : ''}
     <div class="row">${doc.counts.frames} ball frames · ${doc.counts.contacts} contacts
       (${doc.counts.contacts_fit} fit) · ${doc.counts.bounces} bounces
@@ -2729,6 +2824,11 @@ async function boot() {
       const layer = await fetch('data/best_effort.json?v=' + Date.now());
       if (layer.ok) bestEffortLayer = await layer.json();
     } catch (e) { bestEffortLayer = null; }
+    try {
+      const url = Core.dataVersionLayerUrl(index);
+      const layer = url ? await fetch(url + '?v=' + Date.now()) : null;
+      if (layer && layer.ok) dataVersionLayer = await layer.json();
+    } catch (e) { dataVersionLayer = null; }
     CURRENT_COHORT = !!(index.local_s6 || index.automatic_s6);
     COHORT_LABEL = Core.currentCohortLabel(index);
     if (CURRENT_COHORT) {

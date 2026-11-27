@@ -112,6 +112,44 @@ def test_track_export_uses_the_same_single_association_and_declares_its_limits(
     assert contract["abstained"] is True
 
 
+def test_header_only_native_input_keeps_native_schema_for_torso_lock(tmp_path, monkeypatch):
+    """A source with no detections (Swiatek-Bucsa, 2026-11-15) abstains, not crashes downstream."""
+    import sys
+
+    from cv.pipeline.torso_lock import load_torso_boxes
+
+    boxes = tmp_path / "boxes.csv"
+    boxes.write_text("pt,t,clip,frame,x0,y0,x1,y1,conf,x0_native,y0_native,x1_native,y1_native\n")
+    output = tmp_path / "sided.csv"
+    monkeypatch.setattr(
+        psa, "coordinate_sizes", lambda _: (psa.res.NATIVE_SIZE, psa.res.NATIVE_SIZE)
+    )
+    monkeypatch.setattr(psa, "load_homographies", lambda _: {})
+    monkeypatch.setattr(psa, "load_frame_homographies", lambda *args, **kwargs: {})
+    monkeypatch.setattr(psa, "track_clips", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "player_side_association",
+            "--boxes",
+            str(boxes),
+            "--court",
+            str(tmp_path / "H.npz"),
+            "--fps",
+            "50",
+            "--output",
+            str(output),
+        ],
+    )
+    psa.main()
+    assert psa.has_native_columns(output)
+    assert load_torso_boxes(output) == {}
+    legacy = tmp_path / "legacy.csv"
+    legacy.write_text("clip,frame,x0,y0,x1,y1,conf\n")
+    assert not psa.has_native_columns(legacy)
+
+
 def _court_homography(native_corners):
     court_corners = np.float32([[0, 0], [10.97, 0], [10.97, 23.77], [0, 23.77]])
     return cv2.getPerspectiveTransform(np.float32(native_corners), court_corners)

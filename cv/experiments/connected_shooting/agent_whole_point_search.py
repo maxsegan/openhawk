@@ -17,6 +17,7 @@ import copy
 from collections.abc import Callable
 from dataclasses import replace
 import json
+import os
 import time
 from pathlib import Path
 
@@ -52,6 +53,7 @@ from cv.experiments.gpu_fit import seed_hook
 from cv.pipeline import paths, provenance, serve_location_prior as serve_location
 from cv.pipeline import s6_first_contact_role as contact_role
 from cv.pipeline import s6_rally_origin_cue as rally_cue
+from cv.pipeline import s6_terminal_latent_grounds as terminal_latent
 from cv.validation.flight_gate_audit import (
     bounce_graded_radius_m,
     transverse_metres_per_pixel,
@@ -64,6 +66,8 @@ BOUNCE_WITNESS_MODES = ("native_ray_average", "subframe_graded_circle")
 BOUNCE_WING_SIZE = 4
 BOUNCE_WING_MINIMUM = 2
 BOUNCE_WING_RADIUS_FRAMES = 12
+WITNESS_BRACKET_ENV = "TENNIS_S6_WITNESS_BRACKET"
+WITNESS_BRACKET_MIN_GAP_FRAMES = 4.0
 BOUNCE_LABEL_SIGMA_FLOOR_PX = 2.0
 #: Owner-approved 2026-09-19 (change M, in person: "increasing ball labeling uncertainty
 #: also makes sense - agreed").  A human click declares its own uncertainty radius; an
@@ -506,6 +510,41 @@ def scoped_branch_events(
 PICTURE_EXIT_ENDING_KINDS = frozenset({"fov_exit", "last_visible_sample"})
 
 
+#: al-ceiling (2026-10-26), default off: ``TENNIS_S6_FINAL_DEAD_BALL_TAIL=exclude`` keeps the final
+#: flight's fit/check rows to the ball's own flight through its last labelled ending impact (the
+#: terminal bounce(s) or the net hit) plus a short witness wing. After that impact the ball's next
+#: interaction (a fence, a player, a ball kid, rolling, a dribble off the net) is unlabelled and the
+#: passive model does not describe it, yet an unresolved-ending scope kept up to ~70 such rows in
+#: the fit. The wing (max of 4 native frames and 0.12 s) keeps the rows that witness the last
+#: labelled bounce, so a labelled second bounce keeps its witnesses. Excluded rows stay native
+#: exposures and are listed in the branch's ``modeled_event_scope``.
+FINAL_DEAD_BALL_TAIL_ENV = "TENNIS_S6_FINAL_DEAD_BALL_TAIL"
+#: The latest receipt per prepared scene (read by the solve that just called ``prepare_attempt``).
+DEAD_BALL_TAIL_RECEIPTS: list[dict] = []
+DEAD_BALL_WING_FRAMES = 4
+DEAD_BALL_WING_SECONDS = 0.12
+
+
+def final_dead_ball_cutoff(
+    events: list[dict], start: float, end: float, fps: float
+) -> float | None:
+    """Last frame the final flight's fit may use, or None (switch off / no labelled ending impact)."""
+    mode = os.environ.get(FINAL_DEAD_BALL_TAIL_ENV, "off")
+    if mode == "off":
+        return None
+    if mode != "exclude":
+        raise ValueError(f"unsupported {FINAL_DEAD_BALL_TAIL_ENV}={mode!r}")
+    impacts = [
+        float(row["frame"])
+        for row in events
+        if row["event_type"] in ("bounce", "net_hit") and start < float(row["frame"]) <= end
+    ]
+    if not impacts:
+        return None
+    wing = max(DEAD_BALL_WING_FRAMES, int(np.ceil(DEAD_BALL_WING_SECONDS * float(fps))))
+    return max(impacts) + wing
+
+
 def prepare_attempt(
     attempt: dict,
     cameras_document: dict,
@@ -521,6 +560,7 @@ def prepare_attempt(
         "legacy_fit_frames_including_existing_terminal_activation"
     ),
     exit_partial_endings: bool = False,
+    terminal_latent_grounds: str = "off",
 ) -> tuple:
     """Build a connected scene while preserving a two-bounce terminal flight.
 
@@ -535,6 +575,10 @@ def prepare_attempt(
     ``exit_partial_endings`` declares a ball-track picture exit or last visible
     sample as a partial flight, like a camera cut: the flight is not required to
     end at its last supplied bounce and no ground ending is claimed.
+
+    ``terminal_latent_grounds="on"`` marks a final flight's ball-track terminal receipt so
+    acceptance treats modelled grounds after its last supplied bounce, up to the second, as
+    latent terminal grounds (``cv.pipeline.s6_terminal_latent_grounds``).
     """
     from cv.experiments.connected_shooting import observation_partition as partition
 
@@ -641,6 +685,28 @@ def prepare_attempt(
             raise ValueError(
                 "zero/one bounce before a volley contact, or one/two terminal bounces required"
             )
+        if index == len(bounds) - 2 and not contact_ending and terminal_track is None:
+            # A ball-track close (held camera, cut, point end, picture exit) already ends the
+            # flight at its own track; the rows up to it are the flight, not a dead-ball tail.
+            cutoff = final_dead_ball_cutoff(events, start, end, attempt["fps"])
+            wing = max(DEAD_BALL_WING_FRAMES, int(np.ceil(DEAD_BALL_WING_SECONDS * attempt["fps"])))
+            fit_array = np.asarray(fit_frames, float)
+            check_array = np.asarray(check_frames, float)
+            # Trim only when the wing keeps a fitted row after the last impact (its witness).
+            if (
+                cutoff is not None
+                and np.any((fit_array > cutoff - wing) & (fit_array <= cutoff))
+                and np.sum(fit_array <= cutoff) >= 4
+                and np.any(check_array <= cutoff)
+            ):
+                excluded = sorted(
+                    np.r_[fit_array, check_array][np.r_[fit_array, check_array] > cutoff]
+                )
+                fit_frames = np.asarray(fit_frames)[fit_array <= cutoff]
+                check_frames = np.asarray(check_frames)[check_array <= cutoff]
+                DEAD_BALL_TAIL_RECEIPTS.append(
+                    {"cutoff_frame": float(cutoff), "excluded_frames": [float(f) for f in excluded]}
+                )
         native.append(frames)
         bounces.append(group)
         for selected, output, minimum in (
@@ -648,7 +714,23 @@ def prepare_attempt(
             (check_frames, heldout, 1),
         ):
             if len(selected) < minimum:
-                raise ValueError(f"flight {index} lacks fixed train/check coverage")
+                # Name the cause: a camera gate that held the window's rows reads differently
+                # from a ball that is absent there (s6-coverage-endings-fix 2026-10-25).
+                visible = [
+                    int(row["frame"])
+                    for row in attempt["owner_ball_labels"]
+                    if row["status"] == "visible" and start <= float(row["frame"]) <= end
+                ]
+                unsupported = sum(
+                    1
+                    for frame in visible
+                    if frame not in cameras or cameras[frame].get("status") != "supported"
+                )
+                raise ValueError(
+                    f"flight {index} lacks fixed train/check coverage "
+                    f"({len(visible)} visible ball rows in the flight window, {unsupported} "
+                    "without a supported camera)"
+                )
             output.append(
                 (
                     selected,
@@ -689,16 +771,19 @@ def prepare_attempt(
             observation_partition=observation_partition,
             bounce_witness_observation_policy=bounce_witness_observation_policy,
             ground_settling=ground_settling,
-            supported_ending=(
-                terminal_track
-                if terminal_track is not None
-                and terminal_track.get("kind")
-                in {"net_stop", "camera_cut", "held_camera", "point_end", "dead_ball"}
-                else {**terminal_track, "partial_flight": True}
-                if exit_partial_endings
-                and terminal_track is not None
-                and terminal_track.get("kind") in PICTURE_EXIT_ENDING_KINDS
-                else None
+            supported_ending=terminal_latent.mark(
+                (
+                    terminal_track
+                    if terminal_track is not None
+                    and terminal_track.get("kind")
+                    in {"net_stop", "camera_cut", "held_camera", "point_end", "dead_ball"}
+                    else {**terminal_track, "partial_flight": True}
+                    if exit_partial_endings
+                    and terminal_track is not None
+                    and terminal_track.get("kind") in PICTURE_EXIT_ENDING_KINDS
+                    else None
+                ),
+                terminal_latent_grounds,
             ),
         )
         scene.validate()
@@ -1239,6 +1324,20 @@ def reversal_impact_witness(
         centre = solve(pixels)
         if one_sided is None and abs(float(centre[0]) - event_frame) > BOUNCE_WING_RADIUS_FRAMES:
             raise np.linalg.LinAlgError("two-sided intersection exceeds the local wing radius")
+        if (
+            one_sided is None
+            and os.environ.get(WITNESS_BRACKET_ENV, "off") == "on"
+            and float(outgoing_frames[0]) - float(incoming_frames[-1])
+            >= WITNESS_BRACKET_MIN_GAP_FRAMES
+            and not (float(incoming_frames[-1]) <= float(centre[0]) <= float(outgoing_frames[0]))
+        ):
+            # al-ceiling (2026-10-26), default off: across an occlusion gap (the ball
+            # unseen for 3+ frames at the bounce) an intersection epoch outside the
+            # observed bracket contradicts the wing assignment it was solved from (a
+            # ball seen falling at f147 cannot have bounced at f146.7): the straight
+            # wings were extrapolated past the gap and do not locate the impact.
+            # Adjacent wings (gap 1-3 frames) overshoot by sub-frame noise and stay.
+            raise np.linalg.LinAlgError("two-sided intersection outside the observed bracket")
     except np.linalg.LinAlgError:
         # Parallel/noisy wings do not manufacture an intersection.  Keep the
         # nearer supported wing and make its extrapolation uncertainty explicit.
@@ -3307,6 +3406,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--terminal-latent-grounds",
+        choices=terminal_latent.MODES,
+        default="off",
+        help=(
+            "the point's final flight with a ball-track terminal may model grounds after its "
+            "last supplied bounce, up to the second, as latent terminal grounds "
+            "(cv.pipeline.s6_terminal_latent_grounds)"
+        ),
+    )
+    parser.add_argument(
         "--exit-partial-endings",
         choices=("off", "on"),
         default="off",
@@ -3492,7 +3601,7 @@ def main() -> None:
     parser.add_argument("--ground-settling", choices=("off", "on"), default="off")
     parser.add_argument(
         "--passive-bounce-response",
-        choices=("off", "coupled_slip"),
+        choices=("off", "coupled_slip", "lateral_kick"),
         default="off",
         help=(
             "Coupled translation/spin after successive grounds with 32-impact capacity; "
@@ -3630,6 +3739,9 @@ def _run_search(args):
     # A bound rally origin and a bound unknown origin both refuse the
     # serve-specific priors; only the rally receipt also asserts a rally stroke.
     origin_role = contact_role.effective_role(role_receipt)
+    from cv.pipeline import s6_rifle_spin
+
+    s6_rifle_spin.set_origin_role(origin_role)
     nonserve_origin = role_receipt is not None
     is_rally = origin_role == "rally"
     origin_reason = None
@@ -3720,6 +3832,11 @@ def _run_search(args):
     owner_approved_gate_receipt = {
         # Read back by per_flight_rescore so the verdict replay builds the same scene.
         **({} if args.exit_partial_endings == "off" else {"exit_partial_endings": "on"}),
+        **(
+            {}
+            if args.terminal_latent_grounds == "off"
+            else {terminal_latent.POLICY_FIELD: args.terminal_latent_grounds}
+        ),
         **(
             {}
             if args.bounce_interval_timing == "off"
@@ -4239,6 +4356,7 @@ def _run_search(args):
                 raise ValueError("optional topology changed source epoch/pixel/camera domain")
         from cv.experiments.connected_shooting.observation_partition import witness_policy
 
+        DEAD_BALL_TAIL_RECEIPTS.clear()
         scene, heldout, bounces, native, outside_window = prepare_attempt(
             branch_attempt,
             cameras_document,
@@ -4251,7 +4369,16 @@ def _run_search(args):
             observation_fallback=observation_fallback,
             fallback_receipt=fallback_receipt,
             exit_partial_endings=args.exit_partial_endings == "on",
+            terminal_latent_grounds=args.terminal_latent_grounds,
         )
+        if DEAD_BALL_TAIL_RECEIPTS:
+            topology_scope = {
+                **topology_scope,
+                "final_flight_dead_ball_tail": {
+                    "switch": f"{FINAL_DEAD_BALL_TAIL_ENV}=exclude",
+                    **DEAD_BALL_TAIL_RECEIPTS[-1],
+                },
+            }
         net_groups = tuple(
             np.asarray(
                 [
@@ -6970,6 +7097,11 @@ def _run_search(args):
         configuration=dict(
             # Read back by per_flight_rescore so the verdict replay builds the same scene.
             **({} if args.exit_partial_endings == "off" else {"exit_partial_endings": "on"}),
+            **(
+                {}
+                if args.terminal_latent_grounds == "off"
+                else {terminal_latent.POLICY_FIELD: args.terminal_latent_grounds}
+            ),
             **(
                 {
                     contact_role.FIELD: role_receipt,

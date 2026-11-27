@@ -96,6 +96,15 @@ def test_trimmed_flight_is_matched_by_its_verdict_span():
     assert not flights[0]["confirmed"]
 
 
+def _index(data, components=()):
+    entry = {
+        "key": "m__pt1",
+        "file": "automatic_s6_m__pt1.json",
+        "component_entries": [{"file": f"automatic_s6_m__pt1__{c}.json"} for c in components],
+    }
+    (data / "index.json").write_text(json.dumps({"points": [entry]}))
+
+
 def test_compact_labels_the_documents_only_when_on(tmp_path, monkeypatch):
     data = tmp_path / "portal" / "3d" / "data"
     data.mkdir(parents=True)
@@ -116,6 +125,7 @@ def test_compact_labels_the_documents_only_when_on(tmp_path, monkeypatch):
         "bounces": [],
     }
     (data / "automatic_s6_m__pt1.json").write_text(json.dumps(doc))
+    _index(data)
     flight = {
         "start_frame": 60.0,
         "fit_only_bounce_rules": {"demote": True, "reasons": [rules.UNWITNESSED]},
@@ -133,3 +143,117 @@ def test_compact_labels_the_documents_only_when_on(tmp_path, monkeypatch):
     assert out["frames"]["acceptance"] == ["best_effort", "best_effort", rules.CONTINUATION]
     assert out["per_flight"]["accepted_flight_indices"] == []
     assert not out["per_flight"]["complete_point"]
+
+
+def test_compact_shows_a_cut_dead_tail_as_modelled_continuation(tmp_path, monkeypatch):
+    from cv.pipeline import point_end_guard as guard
+
+    data = tmp_path / "portal" / "3d" / "data"
+    data.mkdir(parents=True)
+    doc = {
+        "frames": {
+            "frame": [60, 80, 90, 100],
+            "x": [0.0] * 4,
+            "segment": ["flight_00"] * 4,
+            "acceptance": ["accepted"] * 4,
+        },
+        "per_flight": {
+            "flights": [
+                {"flight_index": 0, "start_frame": 60.0, "end_frame": 100.0, "accepted": True}
+            ],
+            "accepted_flight_indices": [0],
+            "complete_point": True,
+        },
+        "bounces": [{"segment": "flight_00", "frame": 95.0}],
+    }
+    (data / "automatic_s6_m__pt1.json").write_text(json.dumps(doc))
+    _index(data)
+    flight = {
+        "start_frame": 60.0,
+        "end_frame": 80.0,
+        "confirmed": True,
+        "dead_tail_cut": {"from_frame": 80.0, "end_frame_before": 100.0},
+    }
+    (tmp_path / "MATCH_RESULT.json").write_text(
+        json.dumps({"attempts": [{"key": "m__pt1", "accepted_flights": [flight]}]})
+    )
+    args = argparse.Namespace(out=tmp_path)
+    for name in (rules.SWITCH, "TENNIS_POST_FIT_CHECKS", guard.SWITCH, guard.TAIL_SWITCH):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(guard.TAIL_SWITCH, "cut")
+    assert runner.step_fit_only_documents(args) is None  # the tail cut needs the guard on
+    monkeypatch.setenv(guard.SWITCH, "annotate")
+    summary = runner.step_fit_only_documents(args)
+    assert summary["status"] == "done" and summary["changed"] == 1
+    out = json.loads((data / "automatic_s6_m__pt1.json").read_text())
+    assert out["frames"]["acceptance"] == ["accepted", "accepted"] + [rules.CONTINUATION] * 2
+    assert out["per_flight"]["accepted_flight_indices"] == [0]  # the flight keeps its tier
+    assert out["per_flight"]["complete_point"]
+    assert out["bounces"][0][rules.CONTINUATION] is True
+
+
+def test_compact_never_relabels_an_orphan_component_document(tmp_path, monkeypatch):
+    """A refit left the first fit's ``__component_1`` on disk, unindexed: it is not read or
+    rewritten, and its flights do not label the published documents."""
+    data = tmp_path / "portal" / "3d" / "data"
+    data.mkdir(parents=True)
+
+    def doc(start):
+        return {
+            "frames": {
+                "frame": [start, start + 40, start + 50],
+                "x": [0.0] * 3,
+                "segment": ["flight_00"] * 3,
+                "acceptance": ["accepted"] * 3,
+            },
+            "per_flight": {
+                "flights": [
+                    {
+                        "flight_index": 0,
+                        "start_frame": float(start),
+                        "end_frame": float(start + 40),
+                        "accepted": True,
+                    }
+                ],
+                "accepted_flight_indices": [0],
+                "complete_point": True,
+            },
+            "bounces": [],
+        }
+
+    (data / "automatic_s6_m__pt1.json").write_text(json.dumps({"per_flight": None}))
+    (data / "automatic_s6_m__pt1__component_0.json").write_text(json.dumps(doc(60)))
+    orphan = json.dumps(doc(60))
+    (data / "automatic_s6_m__pt1__component_1.json").write_text(orphan)
+    _index(data, ["component_0"])
+    flight = {
+        "start_frame": 60.0,
+        "fit_only_bounce_rules": {"demote": True, "reasons": [rules.UNWITNESSED]},
+    }
+    (tmp_path / "MATCH_RESULT.json").write_text(
+        json.dumps({"attempts": [{"key": "m__pt1", "accepted_flights": [flight]}]})
+    )
+    monkeypatch.setenv(rules.SWITCH, "on")
+    summary = runner.step_fit_only_documents(argparse.Namespace(out=tmp_path))
+    assert summary["status"] == "done"
+    assert summary["documents"] == 2 and summary["changed"] == 1
+    assert (data / "automatic_s6_m__pt1__component_1.json").read_text() == orphan
+
+
+def test_ending_bounce_survives_either_rounding_of_the_end():
+    """A flight ending at its own bounce keeps it whether span_key rounds the end up or down
+    (Gauff 104.056958 -> 104.0569 dropped it before; cpu_per_match_r2 section 4)."""
+    bounce = 104.056958
+    for end in (104.057, 104.0569):
+        dense = {
+            "start_frame": 60.0,
+            "end_frame": 130.0,
+            "positions": [[0, i / 10, 1] for i in range(71)],
+            "bounces": [{"frame": bounce, "x": [0, 9, 0]}, {"frame": 120.0, "x": [0, 18, 0]}],
+            "net_hits": [],
+        }
+        flight = {"positions_m": [[0, 0, 1]] * 71, "bounces_spin": [{"frame": bounce}, None]}
+        runner._cut_continuation(flight, dense, end, step=1)
+        assert flight["bounces_xyz_m"] == [[0, 9, 0]]
+        assert flight["continuation"]["after_bounces"] == 1
+        assert flight["bounces_spin"] == [{"frame": bounce}, None]

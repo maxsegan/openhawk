@@ -138,6 +138,34 @@ def _tiebreak_server(state: ScoreState) -> int:
     return state.server if flips % 2 == 0 else 3 - state.server
 
 
+def point_server(state: ScoreState) -> int:
+    """The board row serving the point played on ``state``.
+
+    ``ScoreState.server`` is the game's server; inside a tiebreak it is the tiebreak's first
+    server and the point's server rotates (``_tiebreak_server``).
+    """
+    return _tiebreak_server(state) if state.in_tiebreak else state.server
+
+
+def row_point_server(row: dict) -> int | None:
+    """The board row serving the point of a ledger or ``score_state_v1`` row.
+
+    The row's own ``point_server`` column when present (``point_ledger`` writes it), else
+    :func:`point_server` of its score columns. Outside a tiebreak that is the ``server`` column;
+    a 6-6 row whose points cannot be read gives ``None`` rather than the game server.
+    """
+    if str(row.get("point_server", "")).strip() in ("1", "2"):
+        return int(row["point_server"])
+    if str(row.get("server", "")).strip() not in ("1", "2"):
+        return None
+    state = state_from_columns(row)
+    if state is not None:
+        return point_server(state)
+    if (str(row.get("games_1", "")).strip(), str(row.get("games_2", "")).strip()) == ("6", "6"):
+        return None
+    return int(row["server"])
+
+
 def award_point(state: ScoreState, winner: int, rules: MatchRules = DEFAULT_RULES) -> ScoreState:
     """The single legal successor of ``state`` when ``winner`` (0 or 1) takes the point."""
     loser = 1 - winner
@@ -207,10 +235,35 @@ def parse_read(row: dict) -> dict[str, str] | None:
     return values
 
 
+def state_from_columns(row: dict) -> ScoreState | None:
+    """A decoded ``score_state_v1.csv`` / ledger row back to its :class:`ScoreState`."""
+    try:
+        games = (int(row["games_1"]), int(row["games_2"]))
+        server = int(row["server"])
+        completed = tuple(
+            tuple(int(x) for x in part.split("-"))
+            for part in str(row.get("completed_sets") or "").split(";")
+            if part
+        )
+        tokens = (str(row["points_1"]), str(row["points_2"]))
+        if games == (6, 6):
+            points = (int(tokens[0]), int(tokens[1]))
+        else:
+            points = (POINT_WORDS.index(tokens[0]), POINT_WORDS.index(tokens[1]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return ScoreState(completed, games, points, server)  # type: ignore[arg-type]
+
+
 def legal_completed_set(games: tuple[int, int]) -> bool:
     """A finished set is 6-n with n <= 4, 7-5, or 7-6; anything else is a misread."""
     high, low = max(games), min(games)
     return (high == 6 and low <= 4) or (high == 7 and low in (5, 6))
+
+
+def _ascii_int(token: str) -> bool:
+    """``int()``-parsable digits (``str.isdigit`` also accepts superscripts such as the "6²" tiebreak)."""
+    return token.isascii() and token.isdigit()
 
 
 def legal_running_games(games: tuple[int, int]) -> bool:
@@ -245,10 +298,10 @@ def state_from_read(
     """Build the state a read describes, or None when the read is not a legal score."""
     try:
         games = (int(read["g1"]), int(read["g2"]))
+        first = [int(value) for value in read["sets1"].split()] if read["sets1"] else []
+        second = [int(value) for value in read["sets2"].split()] if read["sets2"] else []
     except ValueError:
         return None
-    first = [int(value) for value in read["sets1"].split()] if read["sets1"] else []
-    second = [int(value) for value in read["sets2"].split()] if read["sets2"] else []
     if len(first) != len(second):
         return None
     completed = tuple(zip(first, second))
@@ -261,7 +314,7 @@ def state_from_read(
     for key in ("p1", "p2"):
         token = read[key]
         if tiebreak:
-            if not token.isdigit():
+            if not _ascii_int(token):
                 return None
             points.append(int(token))
         else:
@@ -296,7 +349,7 @@ def emission_score(
     ):
         score += weight if predicted[field_name] == read[field_name] else -weight
     if serving_row in (1, 2):
-        actual = _tiebreak_server(state) if state.in_tiebreak else state.server
+        actual = point_server(state)
         score += 0.6 if actual == serving_row else -0.6
     return score
 
@@ -313,8 +366,11 @@ NAME_WEIGHT = 0.4
 HIDDEN_COLUMN_PENALTY = 0.3
 SEED_PREFIX_PENALTY = 0.5
 POINTS_AS_GAMES_PENALTY = 0.5
+# score-reading round 3: one-time cost of a set line that contradicts the known result
+KNOWN_SETS_PENALTY = 60.0
 BLANK_POINTS_BONUS = 0.3
 SHAPE_FLOOR = -3.0
+SETS_WON_LAYOUT_PENALTY = 0.4
 
 
 @dataclass(frozen=True)
@@ -335,6 +391,8 @@ class BoardRead:
     serving_row: int | None = None
     weight: float = 1.0
     run: int = 0
+    #: True for a second ``expand_board_reads`` filled from an earlier send (not a fresh read).
+    inherited: bool = False
 
     @property
     def usable(self) -> bool:
@@ -357,7 +415,7 @@ def row_read_from_raw(row: dict) -> RowRead | None:
             columns.append(token)
     points = row.get("points")
     points = "" if points in (None, "", "null", "NULL") else _token(points)
-    if points and not (points in PTS_TOKENS or (points.isdigit() and int(points) <= 30)):
+    if points and not (points in PTS_TOKENS or (_ascii_int(points) and int(points) <= 30)):
         points = ""
     name = "".join(ch for ch in str(row.get("name") or "").upper() if ch.isalpha())
     return RowRead(columns=tuple(columns), points=points, name=name)
@@ -474,6 +532,7 @@ def expand_board_reads(
                     serving_row=held.serving_row,
                     weight=read.weight,
                     run=read.run,
+                    inherited=moment > start,
                 )
             )
             moment += 1.0
@@ -481,9 +540,27 @@ def expand_board_reads(
 
 
 def _row_alignment_score(
+    expected: tuple[str, ...],
+    expected_points: str,
+    row: RowRead,
+    points_shown: bool,
+    sets_won: str = "",
+) -> float:
+    """The best score over the layout variants that could have produced ``row``.
+
+    With ``sets_won`` (after a completed set) the board may also print one sets-won column
+    in place of the completed sets' games (AO 2016: ``DJO 2 3 40`` = two sets, three games;
+    score-reading round 2), at ``SETS_WON_LAYOUT_PENALTY``."""
+    best = _layout_score(expected, expected_points, row, points_shown)
+    if sets_won and len(expected) >= 2:
+        layout = (sets_won, expected[-1])
+        best = max(best, _layout_score(layout, expected_points, row, points_shown) - SETS_WON_LAYOUT_PENALTY)  # fmt: skip
+    return best
+
+
+def _layout_score(
     expected: tuple[str, ...], expected_points: str, row: RowRead, points_shown: bool
 ) -> float:
-    """The best score over the layout variants that could have produced ``row``."""
     best = SHAPE_FLOOR
     for seed in (0, 1):
         columns = row.columns[seed:]
@@ -516,7 +593,10 @@ def _row_alignment_score(
 
 
 def board_emission_score(
-    state: ScoreState, read: BoardRead, names: dict[int, str] | None = None
+    state: ScoreState,
+    read: BoardRead,
+    names: dict[int, str] | None = None,
+    sets_won_layout: bool = False,
 ) -> float:
     """Score a hypothesis against one board read, letting the grammar pick the layout."""
     if read.rows is None:
@@ -527,10 +607,14 @@ def board_emission_score(
     score = 0.0
     for index, row in enumerate(read.rows):
         score += _row_alignment_score(
-            state.row_tokens(index), state.point_text(index), row, points_shown
+            state.row_tokens(index),
+            state.point_text(index),
+            row,
+            points_shown,
+            str(state.sets_won()[index]) if sets_won_layout else "",
         )
     if read.serving_row in (1, 2):
-        actual = _tiebreak_server(state) if state.in_tiebreak else state.server
+        actual = point_server(state)
         score += SERVE_WEIGHT if actual == read.serving_row else -SERVE_WEIGHT
     if names:
         for index, row in enumerate(read.rows, start=1):
@@ -540,9 +624,16 @@ def board_emission_score(
 
 
 def board_seed_states(
-    reads: Sequence[BoardRead], rules: MatchRules = DEFAULT_RULES, *, limit: int = 160
+    reads: Sequence[BoardRead],
+    rules: MatchRules = DEFAULT_RULES,
+    *,
+    limit: int = 160,
+    sets_won_layout: bool = False,
 ) -> list[ScoreState]:
-    """States the first reads could describe, under every layout variant."""
+    """States the first reads could describe, under every layout variant.
+
+    A sets-won read (``sets_won_layout``) does not show the completed sets' games, so its
+    seeds carry placeholder 6-4 sets in the order of the sets won."""
     seeds: dict[ScoreState, None] = {}
     for server in (1, 2):
         seeds.setdefault(ScoreState((), (0, 0), (0, 0), server), None)
@@ -568,10 +659,22 @@ def board_seed_states(
                     "sets1": " ".join(columns[0][:-1]),
                     "sets2": " ".join(columns[1][:-1]),
                 }
-                for server in (1, 2):
-                    state = state_from_read(read_dict, server, rules)
-                    if state is not None:
-                        seeds.setdefault(state, None)
+                layouts = [read_dict]
+                if (
+                    sets_won_layout
+                    and len(columns[0]) == 2
+                    and all(_ascii_int(c[0]) for c in columns)
+                ):
+                    won = int(columns[0][0]), int(columns[1][0])
+                    if 0 < sum(won) and max(won) < rules.sets_to_win:
+                        sets = [(6, 4)] * won[0] + [(4, 6)] * won[1]
+                        layouts.append(dict(read_dict, sets1=" ".join(str(a) for a, _ in sets),
+                                            sets2=" ".join(str(b) for _, b in sets)))  # fmt: skip
+                for layout in layouts:
+                    for server in (1, 2):
+                        state = state_from_read(layout, server, rules)
+                        if state is not None:
+                            seeds.setdefault(state, None)
         if len(seeds) >= limit:
             break
     return list(seeds)
@@ -637,6 +740,16 @@ def _backtrack(states_per_step, backpointers) -> list[ScoreState | None]:
     return path
 
 
+def _known_set_lines(
+    known_sets: Sequence[tuple[int, int]] | None,
+) -> tuple[tuple[tuple[int, int], ...], ...] | None:
+    """The known set line in both row orders (the board's row order is not known)."""
+    if not known_sets:
+        return None
+    line = tuple((int(a), int(b)) for a, b in known_sets)
+    return line, tuple((b, a) for a, b in line)
+
+
 def decode_board(
     reads: Sequence[BoardRead],
     *,
@@ -646,6 +759,10 @@ def decode_board(
     quick_point_penalty: float = 6.0,
     rules: MatchRules = DEFAULT_RULES,
     names: dict[int, str] | None = None,
+    sets_won_layout: bool = False,
+    jump_penalty: float | None = None,
+    known_sets: Sequence[tuple[int, int]] | None = None,
+    known_sets_penalty: float = KNOWN_SETS_PENALTY,
 ) -> list[ScoreState | None]:
     """Beam-decode one legal score path over raw board reads.
 
@@ -654,24 +771,56 @@ def decode_board(
     an invented point.  Measured over the twelve development windows it moves the decoded
     transition count over those windows from 259 to 227 against 206 owner points, and it costs nothing on the
     three finals.
+
+    Score-reading round 3 (default off):
+
+    - ``jump_penalty``: at every usable read the path may also jump, at this cost, from the best
+      hypothesis to any state that read describes (``board_seed_states`` of the read).  Without
+      it the path can only leave its seed one point at a time, so a seed taken from another
+      match's board (some videos open on the previous match) or a video that
+      skips games is never recovered.
+    - ``known_sets``: the match's real set scores (metadata table result, in either row order).  A
+      hypothesis whose completed sets contradict them pays ``known_sets_penalty`` once, when it
+      seeds, jumps or completes the contradicting set.
     """
     if not reads:
         return []
-    seeds = board_seed_states(reads[:600], rules, limit=max(beam, 160))
+    seeds = board_seed_states(
+        reads[:600], rules, limit=max(beam, 160), sets_won_layout=sets_won_layout
+    )
     if not seeds:
         return [None] * len(reads)
+    known = _known_set_lines(known_sets)
+
+    def contradicts(state: ScoreState) -> float:
+        if known is None or not state.completed:
+            return 0.0
+        n = len(state.completed)
+        return 0.0 if any(line[:n] == state.completed for line in known) else known_sets_penalty
+
     emission_cache: dict[tuple[ScoreState, int], float] = {}
     successor_cache: dict[ScoreState, list[ScoreState]] = {}
+    jump_cache: dict[int, list[ScoreState]] = {}
     backpointers: list[dict[int, int]] = []
     states_per_step: list[list[tuple[ScoreState, float]]] = []
-    current = [(state, 0.0, -1e9) for state in seeds]
+    current = [(state, -contradicts(state), -1e9) for state in seeds]
     for read in reads:
         moment = read.t
         usable = read.rows is not None
         key_run = read.run
         scored: dict[ScoreState, tuple[float, int, float]] = {}
+        jumps: list[tuple[ScoreState, float, float]] = []
+        if jump_penalty is not None and usable and current:
+            targets = jump_cache.get(key_run)
+            if targets is None:
+                targets = board_seed_states([read], rules, sets_won_layout=sets_won_layout)
+                jump_cache[key_run] = targets
+            best = max(range(len(current)), key=lambda k: current[k][1])
+            jumps = [(t, current[best][1] - jump_penalty - contradicts(t), moment) for t in targets]
         for index, (state, total, last_change) in enumerate(current):
             candidates = [(state, total, last_change)]
+            if jumps and index == best:
+                candidates.extend(jumps)
             following = successor_cache.get(state)
             if following is None:
                 following = successors(state, rules)
@@ -680,13 +829,15 @@ def decode_board(
                 penalty = transition_penalty
                 if moment - last_change < quick_point_seconds:
                     penalty += quick_point_penalty
+                if known is not None and successor.completed != state.completed:
+                    penalty += contradicts(successor)
                 candidates.append((successor, total - penalty, moment))
             for candidate, value, change in candidates:
                 if usable:
                     cache_key = (candidate, key_run)
                     emission = emission_cache.get(cache_key)
                     if emission is None:
-                        emission = board_emission_score(candidate, read, names)
+                        emission = board_emission_score(candidate, read, names, sets_won_layout)
                         emission_cache[cache_key] = emission
                     value += emission
                 existing = scored.get(candidate)
@@ -780,11 +931,21 @@ class BoardDecode:
         return out
 
 
+#: Default off. ``on``: a second ``expand_board_reads`` inherited from an earlier send is not a
+#: fresh read, so its ``read_age_seconds`` counts from that send. Off, every second with rows has
+#: age 0, and the ledger's gap fill takes inherited seconds as fresh sightings of the board
+#: (Sonego-Navone pt147: AD-40 carried 5194 -> 5213 s after the point ended; atpdev-yield-gaps).
+READ_AGE_FROM_SENDS_SWITCH = "TENNIS_SCORE_READ_AGE_FROM_SENDS"
+
+
 def _stale_seconds(reads: Sequence[BoardRead]) -> list[float]:
+    import os
+
+    from_sends = os.environ.get(READ_AGE_FROM_SENDS_SWITCH, "off") == "on"
     ages = []
     last = None
     for read in reads:
-        if read.rows is not None:
+        if read.rows is not None and not (from_sends and read.inherited):
             last = read.t
         ages.append(1e6 if last is None else read.t - last)
     return ages
@@ -938,8 +1099,11 @@ def write_board_decode(
     source: str,
     rules: MatchRules = DEFAULT_RULES,
     points_only_boards: bool = False,
+    extra: dict | None = None,
 ) -> Path:
-    """Write the decoded path with its confidence, plus a summary of what it abstains on."""
+    """Write the decoded path with its confidence, plus a summary of what it abstains on.
+
+    ``extra`` (default-off switch receipts) is merged into the summary when given."""
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "score_state_v1.csv"
     rows = decode_result.rows()
@@ -976,6 +1140,7 @@ def write_board_decode(
                     if decode_result.confidence
                     else None
                 ),
+                **(extra or {}),
             },
             indent=2,
             sort_keys=True,
@@ -987,6 +1152,193 @@ def write_board_decode(
 
 def read_raw_records(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.open() if line.strip()]
+
+
+def _name_tokens(name: str | None, min_len: int = 3) -> frozenset[str]:
+    """Upper-case ASCII name words of at least ``min_len`` letters (2 keeps WU, BU, LI)."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(name or "").upper())
+    text = "".join(c if c.isascii() and c.isalpha() else (" " if not c.isalpha() else "?")
+                   for c in text if not unicodedata.combining(c))  # fmt: skip
+    words = (w for w in text.split() if len(w) >= min_len)
+    return frozenset(w for w in words if len(w) >= 3 or w not in NAME_PARTICLES)
+
+
+def _same_player(
+    row: frozenset[str], player: frozenset[str], *, abbreviations: bool = False
+) -> bool:
+    """A row's name tokens name ``player``: a token close in spelling (OCR, accents, case).
+
+    With ``abbreviations`` a three-letter row token also names a longer roster token it
+    starts (only used against the match id's roster, never between two board reads)."""
+    from difflib import SequenceMatcher
+
+    for x in row:
+        for y in player:
+            if x == y:
+                return True
+            if min(len(x), len(y)) < 3:
+                continue  # two-letter names (WU, BU) only match exactly
+            if min(len(x), len(y)) >= 4 and (x.startswith(y) or y.startswith(x)):
+                return True
+            if abbreviations and len(x) == 3 and len(y) > 3 and y.startswith(x):
+                return True  # three-letter board abbreviations (AO 2016: DJO / MUR)
+            if abbreviations and len(x) >= 3 and len(y) > len(x) and y.endswith(x):
+                return True  # a box cutting the name's start (RG 2016: OVIC / RAY)
+            if SequenceMatcher(None, x, y).ratio() >= 0.75:
+                return True
+    return False
+
+
+FOREIGN_MAX_SHARE = 0.15
+# roster matching keeps two-letter surnames (Y. WU, BU YUNCHAOKETE), matched exactly
+ROSTER_MIN_LEN = 2
+NAME_PARTICLES = frozenset({"DE", "DA", "DI", "DU", "LE", "LA", "EL", "AL", "TE", "VD"})
+GENDER_TOKENS = ("m", "w")
+
+Roster = list[tuple[frozenset[str], frozenset[str]]]
+
+
+def roster_splits(match_id: str | None) -> Roster:
+    """The two players' name tokens from a match id, as every split the id allows.
+
+    ``player_identity.roster_from_match_id`` splits the name tokens in half and is sure only
+    when the id holds exactly two names of the expected length; a three-token name
+    (``budkov_kjaer``) or a particle leaves the split uncertain.  The sure split is returned
+    alone; otherwise every split of the name tokens into two non-empty players is, so a
+    board naming the two players matches one of them.  Empty when the id names no players."""
+    from cv.pipeline.player_identity import roster_from_match_id
+
+    if not match_id:
+        return []
+    roster = roster_from_match_id(match_id)
+    if roster.names and roster.confidence == "high":
+        a, b = (_name_tokens(n, ROSTER_MIN_LEN) for n in roster.names)
+        return [(a, b)] if a and b else []
+    tokens = match_id.split("_")
+    marker = max((i for i, t in enumerate(tokens) if t in GENDER_TOKENS or t.isdigit()), default=-1)
+    names = tokens[marker + 1 :]
+    if marker < 0 or len(names) < 2:
+        return []
+    out = []
+    for k in range(1, len(names)):
+        a = _name_tokens(" ".join(names[:k]), ROSTER_MIN_LEN)
+        b = _name_tokens(" ".join(names[k:]), ROSTER_MIN_LEN)
+        if a and b:
+            out.append((a, b))
+    return out
+
+
+def roster_rows(names: tuple[frozenset[str], frozenset[str]], roster: Roster) -> int:
+    """How many of a two-row board's rows name this match's players: 2 = its own board
+    (one row each, in either order), 1 = one of them against someone else, 0 = neither."""
+    r0, r1 = names
+    best = 0
+    for a, b in roster:
+        if (
+            _same_player(r0, a, abbreviations=True) and _same_player(r1, b, abbreviations=True)
+        ) or (_same_player(r0, b, abbreviations=True) and _same_player(r1, a, abbreviations=True)):
+            return 2
+        ours = a | b
+        best = max(best, sum(_same_player(r, ours, abbreviations=True) for r in (r0, r1)))
+    return min(best, 1)
+
+
+def _row_name_pair(record: dict, min_len: int = 3) -> tuple[frozenset, frozenset] | None:
+    rows = ((record.get("raw") or {}).get("rows")) or []
+    if len(rows) != 2:
+        return None
+    names = tuple(_name_tokens(row.get("name"), min_len) for row in rows)
+    return names if all(names) else None
+
+
+def drop_foreign_boards(
+    records: list[dict],
+    *,
+    max_share: float = FOREIGN_MAX_SHARE,
+    roster: Roster | None = None,
+    report: dict | None = None,
+) -> tuple[list[dict], int]:
+    """Blank reads whose two player rows are not this match's players (default off).
+
+    Point-capture lane, 2026-10-21: a broadcast that opens on another match's scoreboard (or
+    shows a graphic of a player's previous match) seeds the decoder with that match's sets and
+    games, and every later state is offset (de Minaur-Davidovich Fokina: 0 of 25 truth serves
+    linked).  The match's players are the most common pair of row names; a two-row read whose
+    rows do not each name a different one of them (spelling-tolerant: accents, OCR slips) is
+    replaced by an absent board, so it stays in the timeline as a non-observation.  Reads
+    without two named rows are kept.  When more than ``max_share`` of the named reads would be
+    blanked, the reader is misreading names rather than seeing other matches (a production
+    match read one player as RAMOS-VINOLAS, RUBLEV, RANDEVU, NADAL...), so nothing is blanked.
+
+    With ``roster`` (``roster_splits`` of the match id; score-reading round 2, 2026-10-24) the
+    players are the match's own, not the most common pair: a box on a ticker of other matches
+    reads other matches' boards more often than its own (Boulter-Osorio), so the dominant pair
+    is a foreign one.  Reads naming neither player are always blanked; reads naming one of
+    them against someone else are blanked unless they exceed ``max_share`` of the named reads
+    (then one name is being misread).  When no read names both players the source may show
+    another match: the dominant-pair rule applies unchanged.  ``report`` receives the counts.
+    """
+    pair = _row_name_pair
+    if roster:
+        classes = [
+            None if (n := pair(r, ROSTER_MIN_LEN)) is None else roster_rows(n, roster)
+            for r in records
+        ]
+        named = sum(c is not None for c in classes)
+        own, one, none = (sum(c == k for c in classes) for k in (2, 1, 0))
+        if report is not None:
+            report.update(
+                named=named, own=own, one_player=one, neither=none, own_board_found=own > 0
+            )
+        if own:
+            blank = {0} if one > max_share * max(1, named) else {0, 1}
+            out = [
+                dict(r, raw={"present": False, "rows": []}, read={}) if c in blank else r
+                for r, c in zip(records, classes)
+            ]
+            return out, sum(c in blank for c in classes)
+
+    counts: dict[tuple, int] = {}
+    for record in records:
+        names = pair(record)
+        if names:
+            key = tuple(sorted(" ".join(sorted(n)) for n in names))
+            counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return records, 0
+    a, b = (frozenset(x.split()) for x in max(counts, key=counts.get))
+    out, dropped, named = [], 0, 0
+    for record in records:
+        names = pair(record)
+        if names:
+            named += 1
+            r0, r1 = names
+            ours = (_same_player(r0, a) and _same_player(r1, b)) or (
+                _same_player(r0, b) and _same_player(r1, a)
+            )
+            if not ours:
+                record = dict(record, raw={"present": False, "rows": []}, read={})
+                dropped += 1
+        out.append(record)
+    if dropped > max_share * named:
+        return records, 0
+    return out, dropped
+
+
+def known_result(match_id: str, metadata: Path) -> list[tuple[int, int]] | None:
+    """The metadata table's final set scores for ``match_id`` (None for retirements, walkovers or a
+    missing row): the known-result prior of :func:`decode_board`."""
+    import re
+
+    from cv.pipeline import player_names
+
+    row = player_names.metadata_row(match_id, metadata)
+    score = (row or {}).get("score") or ""
+    if not score or re.search(r"RET|W/O|DEF|ABN", score, re.I):
+        return None
+    return player_names.parse_sets(score) or None
 
 
 def main() -> int:
@@ -1010,6 +1362,32 @@ def main() -> int:
         help="candidate support for visible point scores with hidden game columns; requires composed segmentation validation",
     )
     parser.add_argument("--fps", type=float, default=1.0)
+    parser.add_argument(
+        "--drop-foreign-boards",
+        action="store_true",
+        help="blank reads whose player names are not the match's dominant pair (default off)",
+    )
+    parser.add_argument(
+        "--sets-won-column",
+        action="store_true",
+        help="also align rows as a sets-won column + games (AO 2016 design; default off)",
+    )
+    parser.add_argument(
+        "--match-id",
+        help="with --drop-foreign-boards: the players are this match id's roster, not the "
+        "dominant pair (rejects tickers of other matches; default off)",
+    )
+    parser.add_argument(
+        "--jump-penalty",
+        type=float,
+        help="allow recovery jumps to a state a read describes at this cost (round 3; default off)",
+    )
+    parser.add_argument(
+        "--known-result-metadata",
+        type=Path,
+        help="with --match-id: penalise set lines contradicting this metadata table's final score "
+        "(matches.csv; round 3; default off)",
+    )
     args = parser.parse_args()
     if not args.score_runs and not args.vlm_reads:
         parser.error("one of --score-runs or --vlm-reads is required")
@@ -1022,12 +1400,36 @@ def main() -> int:
     rules = MatchRules(args.best_of, args.tiebreak_target, args.deciding_tiebreak_target)
     if args.vlm_reads:
         records = read_raw_records(args.vlm_reads)
+        extra: dict = {}
+        if args.sets_won_column:
+            extra["sets_won_column"] = True
+        if args.drop_foreign_boards:
+            report: dict = {}
+            records, dropped = drop_foreign_boards(
+                records, roster=roster_splits(args.match_id), report=report
+            )
+            print(f"foreign-board filter: {dropped} reads blanked {report}")
+            if args.match_id:
+                extra["own_boards"] = dict(report, match_id=args.match_id, blanked=dropped)
         reads = expand_board_reads(
             board_observations(records, fps=args.fps, points_only_boards=args.points_only_boards)
         )
         names = board_row_names(reads)
+        options: dict = {"sets_won_layout": True} if args.sets_won_column else {}
+        if args.jump_penalty is not None:
+            options["jump_penalty"] = args.jump_penalty
+            extra["jump_penalty"] = args.jump_penalty
+        if args.known_result_metadata and args.match_id:
+            known = known_result(args.match_id, args.known_result_metadata)
+            options["known_sets"] = known
+            extra["known_sets"] = known
         result = decode_board_with_confidence(
-            reads, beam=args.beam, ensemble=args.ensemble, rules=rules, names=names
+            reads,
+            beam=args.beam,
+            ensemble=args.ensemble,
+            rules=rules,
+            names=names,
+            **options,
         )
         csv_path = write_board_decode(
             args.out,
@@ -1035,6 +1437,7 @@ def main() -> int:
             source=str(args.vlm_reads),
             rules=rules,
             points_only_boards=args.points_only_boards,
+            extra=extra or None,
         )
         decoded = sum(state is not None for state in result.path)
         print(f"{len(reads)} observations, {decoded} decoded -> {csv_path}")

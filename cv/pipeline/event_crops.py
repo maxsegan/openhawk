@@ -34,7 +34,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from cv.pipeline import switch_fallbacks
+from cv.pipeline import ball_centre_smoothing, event_sequence_stride, switch_fallbacks
 from cv.pipeline.artifact_cache import (
     receipt_path,
     stage_identity,
@@ -142,12 +142,14 @@ def unique_exposures(duplicate_frames: list[int], n_frames: int) -> list[int]:
     return [frame for frame in range(1, n_frames + 1) if frame not in dropped]
 
 
-def sequence_frames(exposures: list[int], centre: int) -> list[int]:
+def sequence_frames(exposures: list[int], centre: int, stride: int = 1) -> list[int]:
     """Return ``SEQUENCE_LENGTH`` unique-exposure frames around ``centre``.
 
     The centre frame keeps position ``SEQUENCE_RADIUS`` in the returned list; the
     sequence is clamped to the available exposures and, at a clip boundary,
     repeats the nearest available exposure so the tensor shape is constant.
+    ``stride`` > 1 takes every ``stride``-th exposure (``event_sequence_stride``); a fractional
+    ``stride`` (the 50 fps clock) takes the exposure ``round(stride * offset)`` away.
     """
 
     if not exposures:
@@ -156,7 +158,8 @@ def sequence_frames(exposures: list[int], centre: int) -> list[int]:
     position = min(position, len(exposures) - 1)
     output = []
     for offset in range(-SEQUENCE_RADIUS, SEQUENCE_LENGTH - SEQUENCE_RADIUS):
-        index = min(max(position + offset, 0), len(exposures) - 1)
+        step = stride * offset if isinstance(stride, int) else int(round(stride * offset))
+        index = min(max(position + step, 0), len(exposures) - 1)
         output.append(exposures[index])
     return output
 
@@ -965,6 +968,13 @@ def build_broadcast_shard(
         by_clip=by_clip,
         starts=starts,
         track=track,
+        # Default off (TENNIS_EVENT_CROP_SMOOTH): crops centre on kink-aware smoothed
+        # centres; the same frames stay observations (cv.pipeline.ball_centre_smoothing).
+        centre_track=(
+            ball_centre_smoothing.smooth_track(track, ball_centre_smoothing.CROP_CONFIG)
+            if ball_centre_smoothing.enabled()
+            else track
+        ),
         scale=(scale_x, scale_y),
         fps=fps,
         cadence=cadence,
@@ -1016,6 +1026,11 @@ def build_broadcast_shard(
         "bytes": 0 if keep is not None else output.stat().st_size,
         **({} if pixels else {"pixels": "fused"}),
         "fps": fps,
+        **(
+            {"sequence_stride": event_sequence_stride.stride_for(fps)}
+            if event_sequence_stride.enabled()
+            else {}
+        ),
         "missing_source_frames": missing_frames,
         "audio_rows": int(audio_present.sum()),
         "track_observed_rows": int(observed_out.sum()),
@@ -1139,7 +1154,7 @@ def _cut_clip(state: dict, clip: str) -> dict:
     available = sorted(int(path.stem.removeprefix("f_")) for path in directory.glob("f_*.jpg"))
     n_frames = available[-1] if available else 0
     exposures = unique_exposures(state["cadence"].get(clip, []), n_frames)
-    observations = state["track"].get(clip, {})
+    observations = state.get("centre_track", state["track"]).get(clip, {})
     centre_x, centre_y, observed = track_centres(observations, frames, scale_x, scale_y)
     for position, row in enumerate(shard_members):
         if math.isfinite(row.centre_x) and math.isfinite(row.centre_y):
@@ -1149,8 +1164,9 @@ def _cut_clip(state: dict, clip: str) -> dict:
 
     needed: set[int] = set()
     plan = []
+    stride = event_sequence_stride.stride_for(fps)
     for position, frame in enumerate(frames):
-        members = sequence_frames(exposures, frame)
+        members = sequence_frames(exposures, frame, stride)
         plan.append(members)
         needed.update(members)
         needed.add(frame)
@@ -1401,6 +1417,12 @@ def ensure_runtime_dataset(
     shot_args = {"live_shot_camera": True} if live_shot_camera else {}
     # Fused crops (metadata shards; inference cuts the pictures) are another cache entry too.
     fused_args = {"fused": True} if fused_enabled() and not alternate else {}
+    # Smoothed crop centres are a different cache entry (default off keeps the identity).
+    smooth = ball_centre_smoothing.configuration() if not alternate else None
+    smooth_args = {"crop_centre_smoothing": smooth} if smooth else {}
+    # Time-normalised sequences at >= 45 fps are a different cache entry (default off).
+    stride = event_sequence_stride.configuration()
+    stride_args = {"sequence_stride": stride} if stride else {}
     stage = "event_crops_alternate" if alternate else "event_crops"
     expected_schema = ALTERNATE_SCHEMA if alternate else SCHEMA
     builder = build_alternate_dataset if alternate else build_dataset
@@ -1414,6 +1436,8 @@ def ensure_runtime_dataset(
             **track_args,
             **shot_args,
             **fused_args,
+            **smooth_args,
+            **stride_args,
         },
         "inputs": crop_input_paths(
             root, alternate=alternate, court_geometry=court_geometry, event_track=event_track

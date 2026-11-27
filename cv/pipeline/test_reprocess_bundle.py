@@ -250,3 +250,33 @@ def test_an_unbundled_clip_regenerates_from_its_point_window(tmp_path):
         rb.regenerate_frames(
             bundle, ["pt0001", "pt0002"], frames, video, {"pt0001": {"pt": 1, "t0": 0.8, "t1": 1.4}}
         )
+
+
+def test_an_unbundled_clip_gets_its_archived_receipt_back_byte_for_byte(tmp_path):
+    """A re-extracted receipt records today's code and fails the listing check of S6
+    preparation; the receipt archived with the frames (s6_frames.tar.zst) is put back."""
+    out, video = _match(tmp_path)
+    rb.write(out, MATCH, workers=2)
+    frames = out / "upstream" / MATCH / rb.FRAMES_DIR
+    original = (frames / "pt0001" / "extraction_receipt.json").read_bytes()
+    archive = out / rb.FRAMES_ARCHIVE
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    member = f"upstream/{MATCH}/{rb.FRAMES_DIR}/pt0001/extraction_receipt.json"
+    subprocess.run(
+        ["tar", "-I", "zstd -q", "-cf", str(archive), "-C", str(out), member], check=True
+    )
+    shutil.rmtree(frames)
+    bundle = rb.extract_bundle(out, tmp_path / "work" / "bundle")
+    archived = rb.archived_frame_receipts(out, ["pt0001", "pt0002"])
+    assert archived == {"pt0001": original}
+
+    windows = {"pt0001": {"pt": 1, "t0": 0.0, "t1": 0.6}}
+    result = rb.regenerate_frames(bundle, ["pt0001", "pt0002"], frames, video, windows, archived)
+    assert result["clips"]["pt0001"]["receipt"] == "archived"
+    assert (frames / "pt0001" / "extraction_receipt.json").read_bytes() == original
+
+    shutil.rmtree(frames)
+    with pytest.raises(ValueError, match="archived extraction receipt differs"):
+        rb.regenerate_frames(
+            bundle, ["pt0001", "pt0002"], frames, video, windows, {"pt0001": b"{}"}
+        )

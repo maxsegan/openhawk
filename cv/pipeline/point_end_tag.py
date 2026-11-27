@@ -17,14 +17,39 @@ A serve call is dropped when the fitted flight from that contact starts below
 ``SERVE_MIN_HEIGHT_M``: it is a groundstroke, not a serve.
 - ``out_bounce``: the first supported bounce outside the singles court by more than
   the shared out-bounce margin (``s6_contact_components.out_bounce_call``).
+  With ``TENNIS_ENDING_OUT_AGREEMENT=on`` (or a plan prepared under it) a court-reading
+  call is dropped when an accepted flight's fitted bounce at that frame contradicts it:
+  more than ``OUT_AGREEMENT_TOLERANCE_M`` from the raw reading and inside the singles
+  court. No fitted bounce at the call leaves it standing (``unmeasured``).
 
 Every flight starting after the call is tagged, up to a contact that follows
 ``RESTART_S`` without any supported row (the next serve). The call and the serve
-flight themselves stay untagged. Development evidence, 2026-09-28:
+flight themselves stay untagged.
+
+With ``TENNIS_POINT_END_RALLY_VETO=last_attempt`` (fit-integrity lane, 2026-10-24) a serve-type
+call tags nothing when the attempt is the last serve attempt of its ledger point (no later
+attempt ``pt`` shares its ``point_index``: no second serve followed, so the serve was played) and
+at least ``LAST_ATTEMPT_MIN_TAGGED`` flights would be tagged (a lone knock-back after a double
+fault stays tagged); the call is kept with ``vetoed: "last_serve_attempt"``. On 17 development
+Hawk-Eye matches every flight hidden behind a serve called on a serve Hawk-Eye has in (345) sat
+on such an attempt; held back (13 dryrun4 matches, scored once) the veto re-admitted 231 of 252
+such flights and 4 knock-back flights, and re-admitted flights matched Hawk-Eye strikes at 77.8%
+against 77.7% for ordinary flights (``cv/experiments/fit_integrity/REPORT.md``). The caller
+supplies ``last_in_point`` (``last_serve_attempts``); without it nothing is vetoed.
+
+With ``TENNIS_POINT_END_RALLY_VETO=on`` (default off) a serve-type call (the four
+serve calls above) tags nothing when the first two flights it would tag start at
+opposite ends of the court: a rally follows, not a single knock-back. On the
+Hawk-Eye overlap development matches (point-endings lane, 2026-10-24) such flights
+matched real Hawk-Eye strikes at 80.5%, the rate of ordinary validated flights
+(82.3%); the call itself is kept with ``vetoed: "rally_follows"``. Development evidence, 2026-09-28:
 ``cv/experiments/dead_ball/FINAL_REPORT_dead_ball.md``.
 """
 
 from __future__ import annotations
+
+import math
+import os
 
 from cv.pipeline import s6_contact_components as components
 from cv.pipeline import s6_first_contact_role as role
@@ -44,6 +69,18 @@ FITTED_SERVE_FAULT_M = 0.6
 #: run: 0.1-0.7 m). Opened-panel serves start at 2.06 m and up except two.
 SERVE_MIN_HEIGHT_M = 2.0
 RESTART_S = 4.0
+#: A fitted bounce within this of the raw out reading agrees with it (the 0.75 m call
+#: margin plus about one fitted witness sigma). d000 disagreed by 6.0 m.
+OUT_AGREEMENT_TOLERANCE_M = 1.0
+#: A fitted bounce belongs to the call when its supplied event frame is this close.
+OUT_AGREEMENT_FRAMES = 1.5
+
+RALLY_VETO_ENV = "TENNIS_POINT_END_RALLY_VETO"
+VETO_MODES = ("off", "on", "last_attempt")
+#: The last-attempt veto needs at least this many flights after the call (a rally, not a lone
+#: knock-back after a double fault).
+LAST_ATTEMPT_MIN_TAGGED = 2
+SERVE_CALLS = ("net_serve", "serve_long", "serve_wide", "fitted_serve_fault")
 
 _NET_Y_M = 0.5 * components._COURT_LENGTH_M
 _CENTRE_X_M = 0.5 * components._COURT_WIDTH_M
@@ -165,10 +202,55 @@ def fitted_serve_call(flights: list[dict]) -> dict | None:
     )
 
 
+def fitted_bounces(result: dict) -> list[dict]:
+    """Fitted bounces of the accepted flights of one S6 result: event frame and ground xy."""
+    found = []
+    for flight in (result.get("verdict") or {}).get("flights") or []:
+        if not flight.get("accepted"):
+            continue
+        for witness in flight.get("bounce_witness") or []:
+            xyz = witness.get("modeled_xyz_m") or witness.get("witness_xyz_m")
+            frame = witness.get("supplied_frame", witness.get("modeled_frame"))
+            if xyz is None or frame is None:
+                continue
+            found.append(dict(frame=float(frame), xy_m=[float(xyz[0]), float(xyz[1])]))
+    return found
+
+
+def out_call_agreement(call: dict, bounces: list[dict]) -> dict:
+    """Whether the fitted bounce at a court-reading out call agrees with the raw reading.
+
+    ``contradicted`` needs a fitted bounce at the call that is both more than
+    ``OUT_AGREEMENT_TOLERANCE_M`` from the raw reading and inside the singles court.
+    """
+    raw = call.get("court_xy_m")
+    near = [b for b in bounces if abs(b["frame"] - float(call["frame"])) <= OUT_AGREEMENT_FRAMES]
+    if raw is None or not near:
+        return dict(status="unmeasured", tolerance_m=OUT_AGREEMENT_TOLERANCE_M)
+    fitted = min(near, key=lambda b: abs(b["frame"] - float(call["frame"])))
+    x, y = fitted["xy_m"]
+    distance = math.hypot(x - raw[0], y - raw[1])
+    fitted_out = components.singles_out_by_m(x, y)
+    agrees = distance <= OUT_AGREEMENT_TOLERANCE_M or fitted_out > 0
+    return dict(
+        status="agrees" if agrees else "contradicted",
+        fitted_xy_m=[x, y],
+        fitted_out_by_m=fitted_out,
+        distance_m=distance,
+        tolerance_m=OUT_AGREEMENT_TOLERANCE_M,
+    )
+
+
 def point_end_call(
-    events: list[dict], flights: list[dict], fps: float | None = None
+    events: list[dict],
+    flights: list[dict],
+    fps: float | None = None,
+    fitted: list[dict] | None = None,
 ) -> dict | None:
-    """The earliest automatic point-end call of one attempt, or None."""
+    """The earliest automatic point-end call of one attempt, or None.
+
+    ``fitted`` (``fitted_bounces``) turns on the out-call agreement check.
+    """
     serve = dead_serve_call(events, fps)
     if serve is not None and any(
         abs(float(f["start_frame"]) - serve["serve_frame"]) <= 3
@@ -179,6 +261,9 @@ def point_end_call(
         serve = None  # the fit says the first contact is no serve
     calls = [serve, fitted_serve_call(flights)]
     out = components.out_bounce_call(events)
+    if out is not None and fitted is not None and out["evidence"] == "court_reading_out":
+        agreement = out_call_agreement(out, fitted)
+        out = None if agreement["status"] == "contradicted" else dict(out, agreement=agreement)
     if out is not None:
         calls.append(dict(out, evidence=f"out_bounce:{out['evidence']}"))
     calls = [c for c in calls if c is not None]
@@ -201,26 +286,106 @@ def _restart_frame(events: list[dict], call: dict, fps: float | None) -> float |
     return None
 
 
-def tag(events: list[dict], flights: list[dict], fps: float | None = None) -> dict | None:
-    """Mark each flight record ``after_point_end`` in place; return the attempt's call."""
-    call = point_end_call(events, flights, fps)
+def veto_mode(environ=None) -> str:
+    value = (os.environ if environ is None else environ).get(RALLY_VETO_ENV, "off")
+    if value not in VETO_MODES:
+        raise ValueError(f"{RALLY_VETO_ENV} must be one of {VETO_MODES}, not {value!r}")
+    return value
+
+
+def rally_veto_mode(environ=None) -> bool:
+    return veto_mode(environ) == "on"
+
+
+def last_serve_attempts(ledgers: list[dict]) -> list[bool]:
+    """Per attempt (ledger rows in attempt order): True when no attempt with a higher ledger
+    ``pt`` shares its ``point_index`` (the point's last serve attempt; split children of one
+    attempt share its row)."""
+
+    def pt(ledger: dict) -> int:
+        try:
+            return int((ledger or {}).get("pt") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    top: dict = {}
+    for ledger in ledgers:
+        point = (ledger or {}).get("point_index")
+        top[point] = max(top.get(point, pt(ledger)), pt(ledger))
+    return [pt(ledger) == top[(ledger or {}).get("point_index")] for ledger in ledgers]
+
+
+def is_serve_call(call: dict | None) -> bool:
+    return call is not None and str(call.get("evidence", "")).split(":")[0] in SERVE_CALLS
+
+
+def _end(flight: dict) -> str | None:
+    start = flight.get("start_xyz_m")
+    if start is not None:
+        return "near" if float(start[1]) < _NET_Y_M else "far"
+    side = flight.get("hitter_side")
+    return side if side in ("near", "far") else None
+
+
+def rally_follows(call: dict, tagged: list[dict]) -> bool:
+    """A serve-type call followed by flights from both ends: a rally, not a knock-back."""
+    if str(call.get("evidence", "")).split(":")[0] not in SERVE_CALLS or len(tagged) < 2:
+        return False
+    first, second = sorted(tagged, key=lambda f: float(f["start_frame"]))[:2]
+    ends = _end(first), _end(second)
+    return None not in ends and ends[0] != ends[1]
+
+
+def tag(
+    events: list[dict],
+    flights: list[dict],
+    fps: float | None = None,
+    fitted: list[dict] | None = None,
+    rally_veto: bool | None = None,
+    last_in_point: bool | None = None,
+) -> dict | None:
+    """Mark each flight record ``after_point_end`` in place; return the attempt's call.
+
+    ``rally_veto`` overrides the ``on`` mode of the switch; ``last_in_point`` feeds the
+    ``last_attempt`` mode (None: unknown, no veto)."""
+    call = point_end_call(events, flights, fps, fitted)
     restart = _restart_frame(events, call, fps) if call is not None else None
-    for flight in flights:
-        start = float(flight["start_frame"])
-        after = (
+    after = {
+        id(flight): (
             call is not None
-            and start > float(call["frame"])
-            and (restart is None or start < restart - 0.5)
+            and float(flight["start_frame"]) > float(call["frame"])
+            and (restart is None or float(flight["start_frame"]) < restart - 0.5)
         )
-        flight["after_point_end"] = bool(after)
-        flight["point_end_signal"] = call["evidence"] if after else None
+        for flight in flights
+    }
+    vetoed = None
+    mode = veto_mode()
+    if call is not None and (mode == "on" if rally_veto is None else rally_veto):
+        if rally_follows(call, [f for f in flights if after[id(f)]]):
+            vetoed = "rally_follows"
+    elif (
+        mode == "last_attempt"
+        and last_in_point
+        and is_serve_call(call)
+        and sum(bool(v) for v in after.values()) >= LAST_ATTEMPT_MIN_TAGGED
+    ):
+        vetoed = "last_serve_attempt"
+    for flight in flights:
+        tagged = bool(after[id(flight)]) and not vetoed
+        flight["after_point_end"] = tagged
+        flight["point_end_signal"] = call["evidence"] if tagged else None
     if call is not None:
         call = dict(call, schema=SCHEMA, restart_frame=restart)
+        if vetoed:
+            call["vetoed"] = vetoed
     return call
 
 
-def tag_result(result: dict, flights: list[dict]) -> dict | None:
+def tag_result(result: dict, flights: list[dict], last_in_point: bool | None = None) -> dict | None:
     """``tag`` on the event rows of the S6 result the flight records came from."""
     events = result_events(result)
     fps = ((_context(result) or {}).get("attempt") or {}).get("fps")
-    return tag(events, flights, fps)
+    plan = result.get("source_plan") or {}
+    agreement = plan.get(components.OUT_AGREEMENT_FIELD) or components.out_agreement_mode()
+    fitted = fitted_bounces(result) if agreement != components.OUT_AGREEMENT_OFF else None
+    return tag(events, flights, fps, fitted, last_in_point=last_in_point)

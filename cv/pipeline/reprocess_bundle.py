@@ -550,6 +550,33 @@ def bundle_member(match: Path, member: str) -> bytes | None:
         return handle.read() if handle else None
 
 
+FRAMES_ARCHIVE = "archive/s6_frames.tar.zst"
+
+
+def archived_frame_receipts(match: Path, clips: list[str]) -> dict[str, bytes]:
+    """The clips' extraction receipts as archived with the match's native frames
+    (``archive/s6_frames.tar.zst``), byte for byte; clips without one are absent."""
+    archive = Path(match) / FRAMES_ARCHIVE
+    if not archive.is_file() or not clips:
+        return {}
+    wanted = {f"{FRAMES_DIR}/{clip}/extraction_receipt.json": clip for clip in clips}
+    found: dict[str, bytes] = {}
+    unpack = subprocess.Popen([*UNZSTD, "-c", str(archive)], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=unpack.stdout, mode="r|") as tar:
+            for member in tar:
+                suffix = next((w for w in wanted if member.name.endswith("/" + w)), None)
+                if suffix is not None and member.isfile():
+                    found[wanted[suffix]] = tar.extractfile(member).read()
+                    if len(found) == len(wanted):
+                        break
+    finally:
+        unpack.stdout.close()
+        unpack.kill()
+        unpack.wait()
+    return found
+
+
 def extract_bundle(match: Path, destination: Path) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -571,6 +598,7 @@ def regenerate_frames(
     frames_root: Path,
     video: Path,
     points: dict[str, dict] | None = None,
+    archived_receipts: dict[str, bytes] | None = None,
 ) -> dict:
     """Re-extract the clips' native pictures and check each against the stored listing.
 
@@ -581,7 +609,11 @@ def regenerate_frames(
     A clip without a bundled receipt (a complete accepted point, needed by a court start)
     is extracted with a bundled clip's configuration and its own ``points[clip]`` window
     (``{"pt", "t0", "t1"}`` of the point map); its pictures are checked against the listing
-    the same way and it keeps the receipt the extraction writes.
+    the same way and it keeps the receipt the extraction writes, unless ``archived_receipts``
+    holds the receipt archived with the match's frames (``archived_frame_receipts``): that one is
+    put back byte for byte when the listing binds it, because a re-extracted receipt records
+    today's code and no longer matches the listing (every attempt of the match then fails S6
+    preparation: "automatic producer output directory changed").
     """
     from cv.pipeline import ffmpeg_pin, players
     from cv.pipeline.provenance import file_sha256
@@ -654,10 +686,21 @@ def regenerate_frames(
         for name, path in actual.items():
             path.replace(target / name)
         if clip in rebuilt:
-            shutil.copyfile(
-                produced / "extraction_receipt.json", target / "extraction_receipt.json"
-            )
-            report[clip] = {"pictures": len(actual), "identical": True, "receipt": "re-extracted"}
+            entry = listing.get(f"{clip}/extraction_receipt.json")
+            archived = (archived_receipts or {}).get(clip)
+            if entry and archived is not None:
+                if (len(archived), hashlib.sha256(archived).hexdigest()) != entry:
+                    raise ValueError(
+                        f"{clip}: archived extraction receipt differs from the listing"
+                    )
+                (target / "extraction_receipt.json").write_bytes(archived)
+                receipt = "archived"
+            else:
+                shutil.copyfile(
+                    produced / "extraction_receipt.json", target / "extraction_receipt.json"
+                )
+                receipt = "re-extracted"
+            report[clip] = {"pictures": len(actual), "identical": True, "receipt": receipt}
             continue
         original = bundle / "clips" / clip / "extraction_receipt.json"
         shutil.copyfile(original, target / "extraction_receipt.json")

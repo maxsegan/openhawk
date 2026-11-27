@@ -275,3 +275,92 @@ def test_a_source_timestamp_gap_inside_active_play_holds_only_that_point(tmp_pat
     assert frame_cadence.extraction_clock_gaps(gapped, 25.0, [[1.0, 50.0]]) == 1
     assert frame_cadence.extraction_clock_gaps(gapped, 25.0, [[1.0, 20.0]]) == 0
     assert frame_cadence.extraction_clock_gaps(tmp_path, 25.0, [[1.0, 50.0]]) == 0
+
+
+def _hold_row(lengths: list[int], fps: float) -> dict:
+    """Classify a clip described by consecutive exposure-hold lengths (1 = unique picture)."""
+    duplicates = []
+    frame = 1
+    for length in lengths:
+        duplicates.extend(range(frame + 1, frame + length))
+        frame += length
+    count = frame - 1
+    return classify_cadence(
+        match_id="m",
+        clip="pt0001",
+        fps=fps,
+        frame_count=count,
+        kept_frames=sorted(set(range(1, count + 1)) - set(duplicates)),
+        active_spans=[[1.0, float(count)]],
+    ).as_dict()
+
+
+@pytest.fixture
+def long_hold_policy(monkeypatch: pytest.MonkeyPatch):
+    from cv.pipeline import frame_cadence
+
+    def set_policy(value: str | None) -> None:
+        if value is None:
+            monkeypatch.delenv(frame_cadence.LONG_HOLD_ENV, raising=False)
+        else:
+            monkeypatch.setenv(frame_cadence.LONG_HOLD_ENV, value)
+
+    return set_policy
+
+
+def test_pure_doubled_motion_holds(long_hold_policy) -> None:
+    long_hold_policy(None)
+    row = _hold_row([2] * 200, 50.0)
+    assert row["decision"] == "timing_hold"
+    assert row["long_hold_policy"] == "short_groups"
+
+
+def test_doubled_motion_with_one_long_still_holds(long_hold_policy) -> None:
+    # Nadal-Wawrinka pt0257 shape: a 25p source doubled to 50 fps with one 51-frame still.
+    lengths = [2] * 120 + [51] + [2] * 69
+    long_hold_policy(None)
+    row = _hold_row(lengths, 50.0)
+    assert row["decision"] == "timing_hold"
+    assert row["long_hold_frames"] == 51
+    assert row["sustained_window_share"] == pytest.approx(1.0)
+    long_hold_policy("legacy")
+    assert _hold_row(lengths, 50.0)["decision"] == "timing_usable"
+
+
+@pytest.mark.parametrize("fps", [50.0, 60000 / 1001])
+def test_native_motion_with_long_still_stays_usable(long_hold_policy, fps: float) -> None:
+    long_hold_policy(None)
+    assert _hold_row([1] * 150 + [40] + [1] * 150, fps)["decision"] == "timing_usable"
+
+
+def test_native_feed_with_graphic_stinger_burst_stays_usable(long_hold_policy) -> None:
+    # Osaka-Svitolina pt0111 shape: a 30p stinger (a still, then a burst of pairs) inside a
+    # native 59.94 clip. Short-group rate passes 5%, but the repeats are not sustained.
+    long_hold_policy(None)
+    row = _hold_row([1] * 59 + [6] + [2] * 14 + [1] * 146, 60000 / 1001)
+    assert row["short_hold_duplicate_rate"] >= 0.05
+    assert row["sustained_window_share"] < 0.8
+    assert row["decision"] == "timing_usable"
+
+
+@pytest.mark.parametrize("policy", [None, "legacy"])
+def test_pulldown_without_long_hold_is_unchanged(long_hold_policy, policy) -> None:
+    long_hold_policy(policy)
+    row = _regular_row(24000 / 1001, 30000 / 1001)
+    assert row["decision"] == "timing_hold"
+    assert cadence_action(row)["action"] == "heal_regular_duplicate_cadence"
+
+
+def test_pulldown_with_long_still_holds(long_hold_policy) -> None:
+    # 23.976 -> 29.97 4:5 pulldown (one pair per five frames) around a replay still.
+    long_hold_policy(None)
+    assert (
+        _hold_row([1, 1, 1, 2] * 40 + [30] + [1, 1, 1, 2] * 40, 30000 / 1001)["decision"]
+        == "timing_hold"
+    )
+
+
+def test_unknown_long_hold_policy_is_refused(long_hold_policy) -> None:
+    long_hold_policy("bogus")
+    with pytest.raises(ValueError):
+        _hold_row([2] * 10, 50.0)

@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -315,6 +316,47 @@ def _support_at_shift(
     return float(np.mean(line - background >= LINE_CONTRAST))
 
 
+#: ``TENNIS_LEAKAGE_SUPPORT_BATCH=on`` (cpu-per-match r2, default off): every shift of
+#: ``court_support`` in one array pass instead of 169 ``_support_at_shift`` calls. Each probe is
+#: the same ``(points + offsets) + shift`` sum, rounded and gathered the same way, each row's
+#: median and each shift's mean are the same numpy reductions, so the support is identical.
+SUPPORT_BATCH = "TENNIS_LEAKAGE_SUPPORT_BATCH"
+
+
+def _best_support(
+    gray: np.ndarray, points: np.ndarray, offsets: np.ndarray, shifts: np.ndarray
+) -> float:
+    height, width = gray.shape[:2]
+    grid = np.asarray([(h, v) for v in shifts for h in shifts], dtype=np.int64)  # loop order
+    probes = (points[:, None, :] + offsets)[None] + grid[:, None, None, :]
+    coordinates = np.rint(probes).astype(int)
+    inside = (
+        (coordinates[..., 0] >= 0)
+        & (coordinates[..., 0] < width)
+        & (coordinates[..., 1] >= 0)
+        & (coordinates[..., 1] < height)
+    )
+    valid = inside.all(axis=2)  # (shift, point)
+    counts = valid.sum(axis=1)
+    rows = np.clip(coordinates[..., 1], 0, height - 1)
+    columns = np.clip(coordinates[..., 0], 0, width - 1)
+    values = gray[rows, columns].astype(np.float32)  # (shift, point, probe)
+    if values.shape[2] == 5:
+        # np.median of four float32 values is the float32 mean of the middle two: same bits.
+        ordered = np.sort(values[..., 1:], axis=2)
+        background = (ordered[..., 1] + ordered[..., 2]) / 2
+    else:
+        background = np.median(values[..., 1:], axis=2)
+    hits = (values[..., 0] - background >= LINE_CONTRAST) & valid
+    best = 0.0
+    minimum = max(int(0.5 * len(points)), 1)
+    for index in range(len(grid)):
+        if counts[index] < minimum:
+            continue  # _support_at_shift returns 0.0, which cannot raise the best
+        best = max(best, float(np.mean(hits[index][valid[index]])))
+    return best
+
+
 def court_support(gray: np.ndarray, samples) -> tuple[float, int]:
     if not samples:
         return 0.0, 0
@@ -326,6 +368,8 @@ def court_support(gray: np.ndarray, samples) -> tuple[float, int]:
         offsets[:, 2 + 2 * index, :] = -normals * distance
     best = 0.0
     shifts = np.arange(-SHIFT_RANGE_PX, SHIFT_RANGE_PX + 1, SHIFT_STEP_PX)
+    if os.environ.get(SUPPORT_BATCH, "off") == "on":
+        return _best_support(gray, points, offsets, shifts), len(samples)
     for vertical in shifts:
         for horizontal in shifts:
             best = max(

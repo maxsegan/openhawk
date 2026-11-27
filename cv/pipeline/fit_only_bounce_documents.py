@@ -16,12 +16,14 @@ rule decisions of its attempt's validated flights (``fit_only_bounce_rules.evalu
 
 Nothing else changes; the document gets a ``fit_only_bounce_rules`` block naming the version,
 the demoted flights and the counts. Idempotent: a document that already carries the block of
-the same version is returned unchanged.
+the same version is returned unchanged unless explicit shorter validated ends
+require a fresh continuation cut.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any
 
@@ -57,6 +59,47 @@ def _cut_path(path: list, frames: list[int], end: float) -> list:
     return [p for p, f in zip(path, sources, strict=True) if f <= end + rules.CONTINUATION_EPS]
 
 
+def _cut_prefix_path(path: list, frames: list[int], end: float, previous_end: float) -> list:
+    """Map an original or already-cut overlay path; unknown mappings are hidden.
+
+    Earlier rule passes may have cut the evenly sampled original path. Its
+    previous endpoint lets us recover that prefix mapping without resampling.
+    """
+    n = len(frames)
+    if not path or not n:
+        return []
+    sources = (
+        frames
+        if n <= PATH_POINTS
+        else [frames[round(i * (n - 1) / (PATH_POINTS - 1))] for i in range(PATH_POINTS)]
+    )
+    if len(path) != len(sources):
+        sources = [frame for frame in sources if frame <= previous_end + rules.CONTINUATION_EPS]
+    if len(path) != len(sources):
+        return []
+    return [
+        point
+        for point, frame in zip(path, sources, strict=True)
+        if frame <= end + rules.CONTINUATION_EPS
+    ]
+
+
+def _bind_validated_end(row: dict, ends: dict[float, float]) -> bool:
+    """Shorten display scope only, retaining its original end and all tier fields."""
+    start = _key(row.get("start_frame", -1))
+    if start not in ends:
+        return False
+    end, previous = float(ends[start]), float(row["end_frame"])
+    if end >= previous - rules.CONTINUATION_EPS:
+        return False
+    row.setdefault(
+        "validated_prefix",
+        {"schema": "viewer_validated_prefix_v1", "end_frame_before": previous},
+    )["end_frame"] = end
+    row["end_frame"] = end
+    return True
+
+
 def flight_states(document: dict[str, Any]) -> dict[float, list[int]]:
     """Flight start frame (rounded to 4) -> sorted native frames with a fitted state."""
     frames = document.get("frames") or {}
@@ -76,21 +119,34 @@ def label_document(
     document: dict[str, Any],
     demoted: dict[float, list[str]],
     states: dict[float, list[int]] | None = None,
+    *,
+    validated_ends: dict[float, float] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """(new document, change summary). ``demoted``: flight start frame (rounded to 4) ->
     rule reasons, for this attempt's validated flights the rules demote. ``states``: flight
     start -> state frames over all the attempt's documents (``flight_states``), for an attempt
-    document whose overlay covers flights fitted in its component documents."""
+    document whose overlay covers flights fitted in its component documents.
+    ``validated_ends`` optionally shortens retained display prefixes by rounded
+    start frame. It never restores or demotes acceptance. A previous rules block
+    does not bypass these new continuation cuts."""
     block = document.get("fit_only_bounce_rules") or {}
-    if block.get("rules_version") == rules.RULES_VERSION:
+    already = block.get("rules_version") == rules.RULES_VERSION
+    if already and not validated_ends:
         return document, {"changed": False, "already": True}
+    ends = {_key(start): float(end) for start, end in (validated_ends or {}).items()}
+    if any(
+        not math.isfinite(start) or not math.isfinite(end) or end <= start
+        for start, end in ends.items()
+    ):
+        raise ValueError("finite validated end after its flight start required")
     doc = copy.deepcopy(document)
     per_flight = doc.get("per_flight") or {}
     rows = per_flight.get("flights") or []
     by_local = {row.get("flight_index"): row for row in rows}
+    prefix_rows = sum(_bind_validated_end(row, ends) for row in rows)
     demoted_rows = []
     for row in rows:
-        reasons = demoted.get(_key(row.get("start_frame", -1)))
+        reasons = None if already else demoted.get(_key(row.get("start_frame", -1)))
         if reasons and row.get("accepted"):
             row["accepted"] = False
             row["tier"] = BEST_EFFORT
@@ -125,11 +181,13 @@ def label_document(
             row = by_local.get(local)
             if row is None:
                 continue
-            if acceptance[i] != "accepted":
+            prefix = _key(row.get("start_frame", -1)) in ends
+            if acceptance[i] != "accepted" and not prefix:
                 continue
             if float(frames["frame"][i]) > float(row["end_frame"]) + rules.CONTINUATION_EPS:
-                acceptance[i] = rules.CONTINUATION
-                continuation_frames += 1
+                if acceptance[i] != rules.CONTINUATION:
+                    acceptance[i] = rules.CONTINUATION
+                    continuation_frames += 1
             elif local in demoted_local:
                 acceptance[i] = BEST_EFFORT
                 best_effort_frames += 1
@@ -139,19 +197,31 @@ def label_document(
         if row is None:
             continue
         if float(bounce.get("frame", -1)) > float(row["end_frame"]) + rules.CONTINUATION_EPS:
-            if row.get("accepted") or row["flight_index"] in demoted_local:
+            if (
+                row.get("accepted")
+                or row["flight_index"] in demoted_local
+                or _key(row.get("start_frame", -1)) in ends
+            ):
+                new = bounce.get(rules.CONTINUATION) is not True
                 bounce[rules.CONTINUATION] = True
-                continuation_bounces += 1
+                continuation_bounces += new if validated_ends is not None else 1
         elif row["flight_index"] in demoted_local:
             bounce["tier"] = BEST_EFFORT
     overlay = doc.get("flight_overlay") or {}
     overlay_cut = overlay_moved = 0
     all_states = {**(states or {}), **flight_states(doc)}
+    original_overlay = copy.deepcopy(overlay.get("flights") or []) if ends else []
+    prefix_overlay = sum(
+        _bind_validated_end(flight, ends) for flight in overlay.get("flights") or []
+    )
+    prior_overlay_ends = {
+        _key(flight["start_frame"]): float(flight["end_frame"]) for flight in original_overlay
+    }
     spans, accepted_flights = [], []
     for flight in overlay.get("flights") or []:
         if not flight.get("accepted"):
             continue
-        reasons = demoted.get(_key(flight.get("start_frame", -1)))
+        reasons = None if already else demoted.get(_key(flight.get("start_frame", -1)))
         if reasons:
             flight["accepted"] = False
             flight["tier"] = BEST_EFFORT
@@ -159,8 +229,24 @@ def label_document(
             spans.append((float(flight["start_frame"]), float(flight["end_frame"])))
         else:
             accepted_flights.append(flight)
+    overlay_continuation = 0
     for record in overlay.get("frames") or []:
         frame = record.get("frame")
+        owner = _row_at(frame, original_overlay) if ends else None
+        if (
+            owner is not None
+            and _key(owner["start_frame"]) in ends
+            and frame > ends[_key(owner["start_frame"])] + rules.CONTINUATION_EPS
+            and not _accepted_at(frame, accepted_flights)
+        ):
+            continuation = {
+                name: record.pop(name)
+                for name in ("fit", "fit_path", "rejected", "rejected_path")
+                if name in record
+            }
+            if continuation:
+                record.setdefault(rules.CONTINUATION, {}).update(continuation)
+                overlay_continuation += 1
         if "fit" in record or "fit_path" in record:
             if any(lo <= frame <= hi for lo, hi in spans) and not _accepted_at(
                 frame, accepted_flights
@@ -172,10 +258,18 @@ def label_document(
         if "fit_path" in record:
             flight = _row_at(frame, accepted_flights)
             if flight is not None:
-                cut = _cut_path(
-                    record["fit_path"],
-                    all_states.get(_key(flight["start_frame"]), []),
-                    float(flight["end_frame"]),
+                start = _key(flight["start_frame"])
+                cut = (
+                    _cut_prefix_path(
+                        record["fit_path"],
+                        all_states.get(start, []),
+                        float(flight["end_frame"]),
+                        prior_overlay_ends[start],
+                    )
+                    if start in ends
+                    else _cut_path(
+                        record["fit_path"], all_states.get(start, []), float(flight["end_frame"])
+                    )
                 )
                 if len(cut) != len(record["fit_path"]):
                     overlay_cut += 1
@@ -192,6 +286,9 @@ def label_document(
             or overlay_cut
             or overlay_moved
             or overlay_demoted
+            or prefix_rows
+            or prefix_overlay
+            or overlay_continuation
         ),
         "demoted_flights": [
             {
@@ -209,12 +306,29 @@ def label_document(
         "overlay_markers_moved": overlay_moved,
         "overlay_flights_demoted": overlay_demoted,
     }
+    if validated_ends is not None:
+        summary.update(
+            validated_prefix_rows=prefix_rows,
+            validated_prefix_overlay_flights=prefix_overlay,
+            overlay_continuation_markers=overlay_continuation,
+        )
     if not summary["changed"]:
-        return document, summary
+        return document, summary | ({"already": True} if already else {})
+    previous = (
+        {key: value for key, value in block.items() if key not in ("rules_version", "note")}
+        if already
+        else {}
+    )
+    for key, value in previous.items():
+        if isinstance(value, int) and key in summary:
+            previous[key] = value + summary[key]
+        elif key == "demoted_flights":
+            previous[key] = value + summary[key]
     doc["fit_only_bounce_rules"] = {
         "rules_version": rules.RULES_VERSION,
         "note": NOTE,
         **{k: v for k, v in summary.items() if k != "changed"},
+        **previous,
     }
     return doc, summary
 

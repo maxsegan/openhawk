@@ -26,6 +26,7 @@ import os
 import cv2
 import numpy as np
 
+from cv.pipeline import court_surface_region
 from cv.pipeline import resolution as res
 from cv.pipeline.court_geometry_gate import assess_court_homography
 
@@ -57,7 +58,14 @@ def median_play_frame(out_dir: str, n: int = 60) -> np.ndarray:
 
 
 def line_mask_observation_mask(shape: tuple[int, ...], top_fraction: float = 0.22) -> np.ndarray:
-    """Pixels retained by the court-line extractor, before testing for painted lines."""
+    """Pixels retained by the court-line extractor, before testing for painted lines.
+
+    Inside ``court_surface_region.observing_surface`` this is the court-surface region of the
+    last picture extracted (when it has one), not the fixed window."""
+    if court_surface_region.active():
+        region = court_surface_region.last_region(shape)
+        if region is not None:
+            return region
     h, w = shape[:2]
     observed = np.ones((h, w), dtype=bool)
     observed[: int(h * top_fraction)] = False
@@ -77,7 +85,10 @@ def line_mask(img: np.ndarray, top_fraction: float = 0.22) -> np.ndarray:
         gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (kernel, kernel))
     )
     mask = ((th > 38) & (hsv[..., 1] < 90)).astype(np.uint8) * 255
-    mask[~line_mask_observation_mask(mask.shape, top_fraction)] = 0
+    if court_surface_region.active():
+        mask[~court_surface_region.observe(img)] = 0
+    else:
+        mask[~line_mask_observation_mask(mask.shape, top_fraction)] = 0
     return mask
 
 

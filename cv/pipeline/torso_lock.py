@@ -51,12 +51,16 @@ def torso_chains(
     boxes_by_frame: dict[int, list[tuple[float, float, float, float]]],
     *,
     link_px: float = LINK_PX,
+    region=None,
 ) -> list[tuple[list[int], list[tuple[float, float, float, float]]]]:
     """Chains of candidates linked frame to frame inside one player's torso.
 
     Returns, per chain, the member indices in frame order and the torso box of
-    each member. Chains do not jump to a different player.
+    each member. Chains do not jump to a different player. ``region`` maps a person
+    box to the part of it a chain must stay in (default: the torso).
     """
+
+    region = region or _torso
 
     if link_px < 0:
         raise ValueError("link radius must be non-negative")
@@ -67,9 +71,9 @@ def torso_chains(
     torsos: list[tuple[float, float, float, float] | None] = [None] * count
     for index, (frame, point) in enumerate(zip(frames, points, strict=True)):
         containing = [
-            (position, _torso(box))
+            (position, region(box))
             for position, box in enumerate(boxes_by_frame.get(int(frame), ()))
-            if _inside(point, _torso(box))
+            if _inside(point, region(box))
         ]
         if len(containing) == 1:
             owners[index], torsos[index] = containing[0]

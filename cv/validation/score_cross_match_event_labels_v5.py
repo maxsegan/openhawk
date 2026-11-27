@@ -148,7 +148,8 @@ def match_events(
             ):
                 continue
             delta = abs(prediction["frame"] - target["frame"])
-            if delta <= tolerance:
+            # A truth row may carry its own (wider) tolerance, e.g. half its labelled interval.
+            if delta <= target.get("tolerance", tolerance):
                 candidates.append((delta, prediction_index, truth_index))
     used_predictions = set()
     used_truth = set()

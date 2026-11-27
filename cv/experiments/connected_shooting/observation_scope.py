@@ -347,7 +347,8 @@ def mark_verdict(
         result["contact_component_reconstruction"] = dict(
             scope=deepcopy(contract),
             geometry_gates_passed=bool(verdict.get("complete_point")),
-            complete_original_source=False,
+            # True only for a stitch over the whole original source (s6_component_stitch).
+            complete_original_source=contract.get("complete_original_source") is True,
             local_to_original=deepcopy(contract["component"]["local_to_original"]),
             reference_flight_coverage="not_evaluated_here",
         )

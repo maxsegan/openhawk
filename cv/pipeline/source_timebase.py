@@ -166,7 +166,9 @@ def _tee_lines(times: Iterable[float], handle) -> Iterator[float]:
 PTS_LINE = "frame|pts_time=%f\n"
 
 
-def audit_source_timebase(video: Path, fps: float, inventory: Path | None = None) -> dict:
+def audit_source_timebase(
+    video: Path, fps: float, inventory: Path | None = None, *, decoder: str = "auto"
+) -> dict:
     """Stream decoded PTS with bounded memory and one CPU decoder thread.
 
     A nonzero decoder exit or error output fails closed, including tail corruption
@@ -181,8 +183,13 @@ def audit_source_timebase(video: Path, fps: float, inventory: Path | None = None
     ``inventory``: also write every frame's PTS line there (FFprobe's own stdout, or NVDEC's
     identical lines), published only for a completed scan, so the S6 source clock
     (``s6_broadcast_backend.source_pts_cache``) need not decode the whole source again.
+    ``decoder="cpu"`` skips NVDEC: the FFprobe container-clock audit only.
     """
-    nvdec = _audit_on_nvdec(video, fps, inventory)
+    if decoder not in {"auto", "cpu"}:
+        raise ValueError(f"unknown timebase audit decoder {decoder!r}")
+    codec = video_codec(video) if decoder == "auto" and cpu_clock_codecs() else None
+    use_nvdec = decoder == "auto" and codec not in cpu_clock_codecs()
+    nvdec = _audit_on_nvdec(video, fps, inventory) if use_nvdec else None
     if nvdec is not None:
         return nvdec
     command = [
@@ -234,7 +241,51 @@ def audit_source_timebase(video: Path, fps: float, inventory: Path | None = None
         }
     )
     report["nominal_timeline_valid"] &= report["completed"]
+    if codec is not None:
+        report["video_codec"] = codec
+        report["nvdec_skipped_for_codec"] = not use_nvdec
     return report
+
+
+#: Codecs whose clock the audit reads on the CPU even when NVDEC decoding is on. NVDEC reports
+#: repeated/skipped PTS around VP9's hidden (alt-ref) and show-existing frames, so its decoded-
+#: frame PTS refused 17 production VP9 uploads whose container clock is exactly regular
+#: (cv/experiments/cadence_bypass_pilot, flag vp9_nvdec_admission_pts). ``off`` restores the
+#: NVDEC audit for every codec.
+VP9_CPU_CLOCK_SWITCH = "TENNIS_TIMEBASE_VP9_CPU_CLOCK"
+CPU_CLOCK_CODECS = frozenset({"vp9"})
+
+
+def cpu_clock_codecs() -> frozenset[str]:
+    value = os.environ.get(VP9_CPU_CLOCK_SWITCH, "on").strip().lower()
+    if value == "off":
+        return frozenset()
+    if value != "on":
+        raise ValueError(f"{VP9_CPU_CLOCK_SWITCH} must be on or off, not {value!r}")
+    return CPU_CLOCK_CODECS
+
+
+def video_codec(video: Path) -> str | None:
+    """The first video stream's codec name from the container header (no decoding)."""
+    completed = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=nw=1:nk=1",
+            str(video),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    name = completed.stdout.strip().splitlines()
+    return name[0].strip().lower() if completed.returncode == 0 and name else None
 
 
 def _copied(lines: Iterable[str], handle) -> Iterator[str]:

@@ -88,8 +88,12 @@ def rebound_velocity(rebound, profile: str, scales=(1.0, 1.0)) -> tuple[np.ndarr
 
 
 def _trace_key(theta, f0, end, fps, surface, bounce_profile, rebound_scales, override):
+    from cv.pipeline import s6_rifle_spin
+
+    # The effective launch (rifle capped per flight under TENNIS_S6_RIFLE_SPIN; the raw vector
+    # when free), so a changed per-flight bound never reuses a stale trace.
     return (
-        np.asarray(theta, float).tobytes(),
+        np.asarray(s6_rifle_spin.effective(np.asarray(theta, float), f0), float).tobytes(),
         float(f0),
         float(end),
         float(fps),
@@ -103,17 +107,19 @@ def _trace_key(theta, f0, end, fps, surface, bounce_profile, rebound_scales, ove
 _SPIN_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
 
 
-def _launch_spin(theta) -> np.ndarray:
+def _launch_spin(theta, f0=None) -> np.ndarray:
     """``spin_vector(theta)``, memoized on the only inputs it reads (``theta[3:]``, length).
 
     Finite-difference and root-bracketing loops integrate many launches that differ only in
     position or query horizon; the velocity-aligned spin basis is then recomputed unchanged.
     """
-    values = np.asarray(theta, float)
+    from cv.pipeline import s6_rifle_spin
+
+    values = np.asarray(s6_rifle_spin.effective(np.asarray(theta, float), f0), float)
     key = (len(values), values[3:].tobytes())
     cached = _SPIN_CACHE.get(key)
     if cached is None:
-        cached = np.asarray(spin_vector(theta), float)
+        cached = np.asarray(spin_vector(values), float)
         _SPIN_CACHE[key] = cached
         if len(_SPIN_CACHE) > 256:
             _SPIN_CACHE.popitem(last=False)
@@ -148,7 +154,7 @@ def integrate(
     """
     x = np.array(theta[:3], float)
     v = np.array(theta[3:6], float)
-    w = _launch_spin(theta)
+    w = _launch_spin(theta, f0)
     state = (
         float(x[0]),
         float(x[1]),
@@ -475,7 +481,7 @@ def first_impact_frame(theta, f0, end, fps, surface, bounce_profile, rebound_sca
     """
     library = fast_flight.native()
     if library is not None and bounce_profile in BOUNCE_PROFILES and _plain_surface(surface):
-        w = _launch_spin(theta)
+        w = _launch_spin(theta, f0)
         state = (
             float(theta[0]),
             float(theta[1]),

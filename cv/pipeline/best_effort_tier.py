@@ -20,8 +20,10 @@ Tiers, best first (one per original flight slot):
   (``striker_ray``); a neighbour lends its contact only when it is validated or a kept fitted
   state. Interpolated states between anchors, not observations; kept only when plausible, not
   turning back at a bounce and following the observed ball at all (``ANCHORED_MEDIAN_PX``).
-- ``none``: fewer than two usable anchors, an implausible or unsupported arc, or a slot after
-  the point's out-bounce call (abstention; stays in the denominator).
+- ``none``: fewer than two usable anchors, an implausible or unsupported arc, a slot after
+  the point's out-bounce call, or a flight S6 contract recovery held (``contract_recovery_hold``:
+  its origin is unknown, so neither its fitted state nor an anchored arc is offered, and it
+  lends no contact to a neighbour). Abstention; stays in the denominator.
 
 Switch ``TENNIS_BEST_EFFORT_TIER`` (``off`` default, ``on``): when off, ``assemble`` writes
 exactly what it wrote before. When on, it adds ``best_effort_flights`` to each attempt row and a
@@ -37,6 +39,8 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+
+from cv.pipeline import s6_emitted_states
 
 SCHEMA = "best_effort_tier_v3"
 SWITCH = "TENNIS_BEST_EFFORT_TIER"
@@ -80,6 +84,8 @@ ANCHORED_MEDIAN_PX = 50.0
 DEMOTED_GATES = ("bounce_rays_agree", "flight_reprojection_supported")
 #: A contact ray anchored at a foot point farther than this horizontally is not used.
 STRIKER_REACH_M = 3.0
+#: Verdict field of a flight S6 contract recovery held (s6_contract_recovery.hold_unknown_origin).
+HOLD_FIELD = "contract_recovery_hold"
 #: Slot plan reasons that place the slot after the point ended (S6 out-bounce call).
 AFTER_POINT_END = ("post_out_bounce_origin",)
 NOTE = (
@@ -323,17 +329,11 @@ def bounce_anchor(frame, events, ball, cams) -> dict | None:
 
 def dense_by_slot(result: dict) -> dict[int, dict]:
     """The fitter's final dense state of each original slot that has one."""
-    dense = {}
-    for component in result.get("component_results") or []:
-        measurement = (component.get("result") or {}).get("measurement") or {}
-        for index, flight in enumerate(measurement.get("dense_flights") or []):
-            dense[(component.get("component_index"), index)] = flight
-    for index, flight in enumerate((result.get("measurement") or {}).get("dense_flights") or []):
-        dense[(None, index)] = flight
+    dense = s6_emitted_states.dense_states(result)
     found = {}
     for flight in (result.get("verdict") or {}).get("flights") or []:
-        state = dense.get((flight.get("component_index"), flight.get("flight_index")))
-        if state is None or abs(float(state["start_frame"]) - float(flight["start_frame"])) > 1:
+        state = s6_emitted_states.emitted_state(flight, dense)
+        if state is None:
             continue
         found[flight.get("original_flight_index", flight.get("flight_index"))] = state
     return found
@@ -392,7 +392,12 @@ def attempt_layer(
     slots_plan = {s.get("original_flight_index"): s for s in plan.get("original_slots") or []}
     events = plan.get("original_events") or []
     validated = {round(float(f["start_frame"]), 1) for f in accepted}
-    dense = dense_by_slot(result)
+    held = {
+        f.get("original_flight_index", f.get("flight_index")): f[HOLD_FIELD]
+        for f in verdict.get("flights") or []
+        if f.get(HOLD_FIELD)
+    }
+    dense = {i: s for i, s in dense_by_slot(result).items() if i not in held}
     cams = _cameras(cameras)
     ball = observed_ball(labels)
     flights = sorted(
@@ -439,6 +444,11 @@ def attempt_layer(
             "role": flight.get("role"),
             "after_point_end": any(r in AFTER_POINT_END for r in plan_reasons),
         }
+        if index in held:
+            rows.append(
+                {**row, "tier": "none", "reason": held[index], "plan_reasons": plan_reasons}
+            )
+            continue
         state = dense.get(index)
         if round(start, 1) in validated:
             # Positions stay in the validated flight; only its reprojection, as a reference.
@@ -535,8 +545,11 @@ def attempt_layer(
             "anchors": anchors,
             "anchors_missing": missing,
         }
-        if len(anchors) < 2 or anchors[0]["kind"] != "contact":
+        if len(anchors) < 2:
             rows.append({**base, "tier": "none", "reason": "too_few_anchors"})
+            continue
+        if anchors[0]["kind"] != "contact":
+            rows.append({**base, "tier": "none", "reason": "first_anchor_not_contact"})
             continue
         arc = ballistic(anchors, fps)
         if arc is None:

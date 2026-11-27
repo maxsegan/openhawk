@@ -89,7 +89,7 @@ def test_ray_at_height_inverts_projection():
     assert np.allclose(found, point, atol=1e-6)
 
 
-def test_attempt_layer_assigns_one_tier_per_slot():
+def _four_slot_case():
     # Slot 0 validated, slot 1 failed a gate with a fitted state, slot 2 has no state but
     # fitted neighbours share both contacts, slot 3 lies after an out-bounce call.
     contacts = {
@@ -190,7 +190,11 @@ def test_attempt_layer_assigns_one_tier_per_slot():
         }
     }
     cameras = {"cameras": [{"frame": f, "supported": True, "P": P.tolist()} for f in range(1, 260)]}
-    accepted = [{"start_frame": 10.0}]
+    return result, cameras, labels, [{"start_frame": 10.0}]
+
+
+def test_attempt_layer_assigns_one_tier_per_slot():
+    result, cameras, labels, accepted = _four_slot_case()
     rows = bet.attempt_layer(result, accepted, cameras, labels, {}, FPS)
     assert [r["tier"] for r in rows] == [
         "validated",
@@ -227,6 +231,46 @@ def test_attempt_layer_assigns_one_tier_per_slot():
     labels_out = [f["label"] for f in portal["points"]["m__pt0001"]]
     assert labels_out[0].startswith("BEST EFFORT · fitted, failed bounce_count_timing")
     assert labels_out[1].startswith("BEST EFFORT · anchored arc")
+
+
+def test_contract_recovery_hold_is_honoured():
+    # S6 contract recovery held slot 1 (unknown origin): no fitted state is offered for it, it
+    # lends no contact to slot 2, which then has no start anchor; slot 3 is unaffected.
+    result, cameras, labels, accepted = _four_slot_case()
+    flight = result["verdict"]["flights"][1]
+    flight.update(role="unknown_origin_flight", contract_recovery_hold="held_for_test")
+    rows = bet.attempt_layer(result, accepted, cameras, labels, {}, FPS)
+    assert [r["tier"] for r in rows] == ["validated", "none", "none", "fitted_unvalidated"]
+    assert rows[1]["reason"] == "held_for_test"
+    assert "positions_m" not in rows[1]
+    assert rows[2]["reason"] == "too_few_anchors"
+    assert rows[2]["anchors_missing"] == ["start_contact"]
+    assert [a["frame"] for a in rows[2]["anchors"]] == [160.0]  # slot 3 still lends its own
+    assert (
+        bet.portal_layer(
+            {"match_id": "m", "attempts": [{"key": "k", "best_effort_flights": rows}]}
+        )["points"]["k"][0]["original_flight_index"]
+        == 3
+    )
+
+
+def test_slot_starting_on_a_bounce_is_not_filed_as_too_few_anchors(monkeypatch):
+    # Slot 2 loses its start contact (held neighbour) but keeps a bounce and its end contact:
+    # two anchors, so the refusal is the missing launch contact, not an anchor shortage.
+    result, cameras, labels, accepted = _four_slot_case()
+    result["verdict"]["flights"][1].update(
+        role="unknown_origin_flight", contract_recovery_hold="held_for_test"
+    )
+    result["source_plan"]["original_slots"][2]["source_bounce_frames"] = [130.0]
+    monkeypatch.setattr(
+        bet,
+        "bounce_anchor",
+        lambda frame, *_: {"kind": "bounce", "frame": frame, "xyz_m": [5.0, 18.0, 0.0]},
+    )
+    rows = bet.attempt_layer(result, accepted, cameras, labels, {}, FPS)
+    assert rows[2]["tier"] == "none"
+    assert rows[2]["reason"] == "first_anchor_not_contact"
+    assert [a["kind"] for a in rows[2]["anchors"]] == ["bounce", "contact"]
 
 
 def test_slot_without_anchors_abstains():

@@ -50,6 +50,29 @@ LAST_IMPACT_BUFFER_SECONDS = 1.6
 # time is a missed serve, not a quiet patch of tennis.
 GAP_FILL_SECONDS = 34.0
 GAP_FILL_THRESHOLD = 0.25
+# Segmentation switches (cv/experiments/segmentation/REPORT.md), both default off so the
+# default attempts are unchanged.  TENNIS_SEG_SCORE_CEILING=off drops the scoreboard change
+# from an attempt's structural ceiling: the decoded board changes late (after the next serve)
+# or is placed by the decoder inside an unread stretch, and on the Hawk-Eye panel 67-78% of
+# windows ending there still had the ball in the air.  TENNIS_SEG_END_CHAIN_GAP=<seconds>
+# extends a predicted end along audio onsets that keep following each other within that gap
+# (a rally the end head closed early), never past the remaining ceiling.
+SCORE_CEILING_SWITCH = "TENNIS_SEG_SCORE_CEILING"
+MINIMUM_CHAIN_EXTENSION_SECONDS = 1.0
+END_CHAIN_GAP_SWITCH = "TENNIS_SEG_END_CHAIN_GAP"
+# TENNIS_SEG_SCORE_SEED=on (default off) seeds an attempt where a point was played but no start
+# fired: between two consecutive attempts whose starts bracket two or more scoreboard changes
+# (one is the earlier attempt's own point), every play-view shot of the gap that lasts
+# SEED_MINIMUM_SHOT_SECONDS and holds SEED_MINIMUM_ONSETS separate impact onsets becomes an
+# attempt spanning the shot (at most MAXIMUM_ATTEMPT_SECONDS). Usually the serve was shown in a
+# close-up and the wide shot cuts in mid-rally. Seeded rows carry start_score 0. Chosen on the
+# 21-match Hawk-Eye audit (cv/experiments/segmentation/seed_probe.py): ~60% of seeds fall in a
+# stretch that holds a missed point, reaching ~half of the 308 missed points.
+SCORE_SEED_SWITCH = "TENNIS_SEG_SCORE_SEED"
+SEED_MINIMUM_SCORE_CHANGES = 2
+SEED_MINIMUM_SHOT_SECONDS = 5.0
+SEED_MINIMUM_ONSETS = 2
+SEED_ONSET_SEPARATION_SECONDS = 0.3
 
 
 # ---------------- native player boxes ------------------------------------------------------
@@ -511,6 +534,20 @@ def assemble_attempts(
     gap_fill_threshold: float = GAP_FILL_THRESHOLD,
     observation_scope: str = "predicted",
     play_probabilities: dict[int, float] | None = None,
+    score_ceiling: bool = True,
+    end_chain_gap: float | None = None,
+    masked_start_rescue: bool = False,
+    onset_start_threshold: float = 0.0,
+    second_start_scores: np.ndarray | None = None,
+    second_start_threshold: float = 0.0,
+    second_gap_fill_veto: float = 0.0,
+    second_play_mask: np.ndarray | None = None,
+    second_off_gate_threshold: float = 0.0,
+    fault_split_threshold: float = 0.0,
+    end_pad: float = 0.0,
+    cut_carry: bool = False,
+    second_lead_in_shot: bool = False,
+    cut_bridge: float = 0.0,
 ) -> list[dict]:
     """Assemble candidate attempt spans, not certified physical ending events.
 
@@ -532,7 +569,7 @@ def assemble_attempts(
     onsets = np.empty(0) if onsets is None else np.asarray(onsets)
     masked = np.where(play_mask, start_scores, 0.0)
     starts = peaks(masked, times, threshold=start_threshold, minimum_gap=MINIMUM_START_GAP_SECONDS)
-    starts = fill_start_gaps(
+    filled = fill_start_gaps(
         starts,
         masked,
         times,
@@ -541,6 +578,44 @@ def assemble_attempts(
         gap_seconds=gap_fill_seconds,
         threshold=gap_fill_threshold,
     )
+    if second_start_scores is not None and second_gap_fill_veto > 0:  # point-capture r2, off
+        # A sub-threshold gap-fill start stands only if the second start head also sees a
+        # serve within 1.5 s (gap fill fires on between-point play-view footage).
+        near = lambda i: second_start_scores[np.abs(times - times[i]) <= 1.5].max()  # noqa: E731
+        filled = [i for i in filled if i in starts or near(i) >= second_gap_fill_veto]
+    starts = filled
+    if masked_start_rescue or onset_start_threshold > 0:  # point-capture, default off
+        from cv.pipeline import extra_starts
+
+        extra: list[int] = []
+        if masked_start_rescue:
+            extra += extra_starts.masked_rescue_starts(
+                start_scores, times, play_mask, starts,
+                threshold=start_threshold, minimum_gap=MINIMUM_START_GAP_SECONDS,
+            )  # fmt: skip
+        if onset_start_threshold > 0:
+            extra += extra_starts.onset_backed_starts(
+                start_scores, times, play_mask, starts + extra, onsets,
+                threshold=onset_start_threshold, minimum_gap=MINIMUM_START_GAP_SECONDS,
+            )  # fmt: skip
+        starts = sorted(set(starts) | set(extra))
+    if second_start_scores is not None and second_start_threshold > 0:  # point-capture r2, off
+        from cv.pipeline import extra_starts
+
+        starts = sorted(set(starts) | set(extra_starts.second_head_starts(
+            second_start_scores, times,
+            play_mask if second_play_mask is None else second_play_mask, starts,
+            threshold=second_start_threshold, minimum_gap=MINIMUM_START_GAP_SECONDS,
+            gate_mask=play_mask if second_off_gate_threshold else None,
+            off_gate_threshold=second_off_gate_threshold or None,
+            shot_starts=np.sort([float(s["t_start"]) for s in shots]) if second_lead_in_shot else None,
+        )))  # fmt: skip
+        if fault_split_threshold > 0:  # point-capture r2, default off
+            starts = sorted(set(starts) | set(extra_starts.fault_split_starts(
+                second_start_scores, times,
+                play_mask if second_play_mask is None else second_play_mask, starts, onsets,
+                threshold=fault_split_threshold, minimum_gap=MINIMUM_START_GAP_SECONDS,
+            )))  # fmt: skip
     shot_ends = np.array([float(shot["t_end"]) for shot in shots])
     attempts = []
     for position, index in enumerate(starts):
@@ -551,8 +626,25 @@ def assemble_attempts(
             if (np.searchsorted(shot_ends, begin, side="right") < len(shot_ends))
             else np.inf
         )
+        if cut_carry and shot_end < begin + MINIMUM_ATTEMPT_SECONDS:
+            # Point-capture r2 (TENNIS_PC_CUT_CARRY, default off): a start peak in the last
+            # second before a cut would be dropped as too short, and the peak the serve makes
+            # just after the cut was suppressed by the minimum start gap.  When the next camera
+            # shot is a play view, the attempt carries across the cut to that shot's end.
+            after = np.where((times > shot_end) & (times <= shot_end + 0.6))[0]
+            if len(after) and play_mask[after[0]]:
+                nxt = np.searchsorted(shot_ends, shot_end, side="right")
+                shot_end = float(shot_ends[nxt]) if nxt < len(shot_ends) else np.inf
+        if cut_bridge > 0 and shot_end < begin + cut_bridge:
+            # Point-capture r3 (TENNIS_PC_CUT_BRIDGE, default off): a start this close before a
+            # cut is a serve whose toss opens in one camera and whose play continues in the
+            # next, of any view class (the view head calls some main cameras crowd).  The
+            # attempt carries across the cut to the next shot's end (still bounded by the next
+            # start, the score change and the 45 s maximum).
+            nxt = np.searchsorted(shot_ends, shot_end, side="right")
+            shot_end = float(shot_ends[nxt]) if nxt < len(shot_ends) else np.inf
         after_score = score_changes[score_changes > begin + MINIMUM_ATTEMPT_SECONDS]
-        score_end = float(after_score[0]) if len(after_score) else np.inf
+        score_end = float(after_score[0]) if len(after_score) and score_ceiling else np.inf
         ceiling = min(following, shot_end, score_end, begin + MAXIMUM_ATTEMPT_SECONDS)
         insufficient = ceiling < begin + MINIMUM_ATTEMPT_SECONDS
         if insufficient and observation_scope == "predicted":
@@ -570,8 +662,14 @@ def assemble_attempts(
             else:
                 finish = begin + MINIMUM_ATTEMPT_SECONDS + last_impact_buffer
             finish = min(finish, ceiling if np.isfinite(ceiling) else finish)
+        if end_pad > 0 and np.isfinite(finish):  # point-capture r2 (silent broadcasts), off
+            finish = min(finish + end_pad, ceiling)
         if not np.isfinite(finish):
             finish = begin + MINIMUM_ATTEMPT_SECONDS
+        if end_chain_gap and np.isfinite(finish):
+            finish = extend_along_onsets(
+                finish, onsets, ceiling, gap=end_chain_gap, buffer=last_impact_buffer
+            )
         scope_fields = {}
         predicted_finish = None if insufficient else max(finish, begin + MINIMUM_ATTEMPT_SECONDS)
         if observation_scope == "structural_context":
@@ -615,6 +713,30 @@ def assemble_attempts(
     return attempts
 
 
+def extend_along_onsets(
+    finish: float, onsets: np.ndarray, ceiling: float, *, gap: float, buffer: float
+) -> float:
+    """Move an attempt end to the last onset chained from it, plus ``buffer``.
+
+    The chain starts at the onset the end was buffered from (``finish - buffer``) and follows
+    onsets that arrive within ``gap`` seconds of the previous one; it never reaches the
+    ceiling (next start, end of the camera shot, 45 s), and it never moves the end earlier.
+    The end moves only when the chain reaches an onset after the current end and the move is
+    at least ``MINIMUM_CHAIN_EXTENSION_SECONDS``, so an end the buffer already placed past the
+    last impact, or one a camera cut follows within a second, is left exactly as it was.
+    """
+    t, last = finish - buffer, None
+    for onset in onsets[(onsets > finish - buffer) & (onsets < ceiling)]:
+        if onset - t > gap:
+            break
+        t = last = float(onset)
+    if last is None or last <= finish:
+        return finish  # nothing audible after the current end: leave it
+    extended = min(last + buffer, ceiling)
+    # A shorter move is a cut a moment later or a trailing bounce, not more rally.
+    return extended if extended - finish >= MINIMUM_CHAIN_EXTENSION_SECONDS else finish
+
+
 # ---------------- per-span assembly ---------------------------------------------------------
 
 
@@ -622,6 +744,43 @@ def assemble_attempts(
 # windows and rejected: leave-one-broadcast-out one-to-one matches fell from 261/27/55 to
 # 247/24/69 and boundary agreement at 0.5 s from 111 to 84 true positives.  The raw features
 # are kept.
+
+
+def seed_score_gaps(
+    attempts: list[dict],
+    play_shots: list[tuple[float, float]],
+    score_changes: np.ndarray,
+    onsets: np.ndarray,
+) -> list[dict]:
+    """``attempts`` plus one seeded attempt per qualifying play shot of an unexplained gap."""
+    ordered = sorted(attempts, key=lambda row: float(row["rally_t_start"]))
+    onsets = np.sort(np.asarray(onsets, dtype=float))
+    seeds = []
+    for before, after in zip(ordered, ordered[1:]):
+        start, end = float(before["rally_t_start"]), float(after["rally_t_start"])
+        changes = int(np.sum((score_changes >= start) & (score_changes < end)))
+        if changes < SEED_MINIMUM_SCORE_CHANGES:
+            continue
+        for shot_start, shot_end in play_shots:
+            if shot_start < float(before["rally_t_end"]) or shot_end > end:
+                continue
+            if shot_end - shot_start < SEED_MINIMUM_SHOT_SECONDS:
+                continue
+            inside = onsets[(onsets >= shot_start) & (onsets < shot_end)]
+            separate = int(len(inside) > 0) + int(
+                np.sum(np.diff(inside) > SEED_ONSET_SEPARATION_SECONDS)
+            )
+            if separate < SEED_MINIMUM_ONSETS:
+                continue
+            seeds.append(
+                {
+                    "rally_t_start": round(shot_start, 3),
+                    "rally_t_end": round(min(shot_end, shot_start + MAXIMUM_ATTEMPT_SECONDS), 3),
+                    "start_score": 0.0,
+                    "end_score": 0.0,
+                }
+            )
+    return sorted(ordered + seeds, key=lambda row: float(row["rally_t_start"]))
 
 
 def score_change_times(path: Path | None) -> np.ndarray:
@@ -882,15 +1041,88 @@ def predict_span(
     end_threshold: float,
     score_runs: Path | None = None,
     observation_scope: str = "predicted",
+    score_ceiling: bool = True,
+    end_chain_gap: float | None = None,
+    score_seed: bool = False,
+    quiet_split: float = 0.0,
+    masked_start_rescue: bool = False,
+    onset_start_threshold: float = 0.0,
+    second_start_model=None,
+    second_start_threshold: float = 0.0,
+    second_gap_fill_veto: float = 0.0,
+    second_features: np.ndarray | None = None,
+    second_play_mask: np.ndarray | None = None,
+    second_off_gate_threshold: float = 0.0,
+    fault_split_threshold: float = 0.0,
+    end_pad: float = 0.0,
+    cut_carry: bool = False,
+    second_ungated: bool = False,
+    silent_start_model=None,
+    silent_start_threshold: float = 0.0,
+    silent_end_model=None,
+    silent_end_pad: float = 0.0,
+    second_lead_in_shot: bool = False,
+    cut_bridge: float = 0.0,
+    toss_anchor: float = 0.0,
+    toss_anchor_seconds: float = 0.0,
+    timeline: dict | None = None,
+    live_gate: float = 0.0,
+    replay_veto: float = 0.0,
+    score_gap_rescue: float = 0.0,
 ) -> list[dict]:
+    """Serve attempts of one span.
+
+    Point-capture round 2 (all default off): ``second_start_model`` adds starts where a second
+    head (retrained on the point-capture timeline truth) peaks at ``second_start_threshold``,
+    on play-view steps or, with ``second_ungated``, on every step; ``silent_*`` replace the
+    second start head and the end head (plus ``silent_end_pad`` seconds) when the match audio
+    holds no onset at all (a muted upload), where every audio feature is empty.
+
+    Point-capture round 3 (all default off, ``cv/experiments/point_capture_r3/REPORT.md``):
+    either start model may be a ``serve_context.ContextHead`` (embedding context; bound to this
+    span here); ``second_lead_in_shot`` keeps the second head's lead inside the peak's shot;
+    ``cut_bridge`` carries a start that close before a cut into the next shot; ``toss_anchor``
+    moves a start back to a strong second-head peak in the seconds before it; ``timeline``
+    (live/replay probabilities per frame, ``serve_context.TimelineHead``) with ``replay_veto``
+    closes every start head inside replays (``live_gate`` opens the play gate; not adopted).
+
+    s1-capture-r2 (default off): ``score_gap_rescue`` adds one attempt per pair of consecutive
+    board changes that brackets no start, at the strongest start-head peak reaching that bar
+    (``cv.pipeline.score_gap_rescue``)."""
     from cv.pipeline import view_classifier
 
+    for head in (second_start_model, silent_start_model):
+        if hasattr(head, "bind"):  # point-capture r3 context head: reads the span's embeddings
+            head.bind(out_dir, times, play_mask)
     audio = _load_audio(out_dir)
     onsets = audio["start_seconds"] + np.where(audio["z"] >= 5.0)[0] * audio["hop_seconds"]
-    return assemble_attempts(
+    if not len(onsets) and (silent_start_model is not None or silent_end_model is not None):
+        if silent_start_model is not None:
+            second_start_model, second_start_threshold = silent_start_model, silent_start_threshold
+            second_ungated, second_features = True, None
+        if silent_end_model is not None:
+            end_model, end_pad = silent_end_model, silent_end_pad
+    if second_start_model is not None and second_ungated:
+        second_play_mask = np.ones(len(times), dtype=bool)
+    live = replay = None
+    if timeline is not None and (live_gate > 0 or replay_veto > 0):
+        # Point-capture r3 (default off): per-frame live / replay probabilities from the
+        # timeline view head, on the grid; ``live_gate`` opens the play gate wherever a point
+        # looks live, ``replay_veto`` closes every start head inside a replay.
+        live = np.interp(times, timeline["times"], timeline["live"])
+        replay = np.interp(times, timeline["times"], timeline["replay"])
+        if live_gate > 0:
+            play_mask = play_mask | (live >= live_gate)
+        if replay_veto > 0:
+            play_mask = play_mask & (replay < replay_veto)
+            if second_play_mask is not None:
+                second_play_mask = second_play_mask & (replay < replay_veto)
+    start_scores = start_model.predict_proba(features)[:, 1]
+    end_scores = end_model.predict_proba(features)[:, 1]
+    attempts = assemble_attempts(
         times,
-        start_model.predict_proba(features)[:, 1],
-        end_model.predict_proba(features)[:, 1],
+        start_scores,
+        end_scores,
         start_threshold=start_threshold,
         end_threshold=end_threshold,
         shots=view_classifier.read_shots(out_dir / "shot_boundaries_v1.csv"),
@@ -904,7 +1136,62 @@ def predict_span(
         }
         if observation_scope == "structural_context"
         else None,
+        score_ceiling=score_ceiling,
+        end_chain_gap=end_chain_gap,
+        masked_start_rescue=masked_start_rescue,
+        onset_start_threshold=onset_start_threshold,
+        second_start_scores=None
+        if second_start_model is None
+        else second_start_model.predict_proba(
+            features if second_features is None else second_features
+        )[:, 1],
+        second_start_threshold=second_start_threshold,
+        second_gap_fill_veto=second_gap_fill_veto,
+        second_play_mask=second_play_mask,
+        second_off_gate_threshold=second_off_gate_threshold,
+        fault_split_threshold=fault_split_threshold,
+        end_pad=end_pad,
+        cut_carry=cut_carry,
+        second_lead_in_shot=second_lead_in_shot,
+        cut_bridge=cut_bridge,
     )
+    if toss_anchor > 0 and second_start_model is not None:  # point-capture r3, default off
+        from cv.pipeline.extra_starts import anchor_toss_starts
+
+        attempts = anchor_toss_starts(
+            attempts, times, second_start_model.predict_proba(
+                features if second_features is None else second_features)[:, 1],
+            threshold=toss_anchor, seconds=toss_anchor_seconds,
+        )  # fmt: skip
+    if quiet_split > 0:  # point-capture switch, default off (cv/pipeline/quiet_gap_split.py)
+        from cv.pipeline.quiet_gap_split import split_quiet_gaps
+
+        attempts = split_quiet_gaps(
+            attempts, times, start_scores, end_scores, onsets,
+            gap=quiet_split, last_impact_buffer=LAST_IMPACT_BUFFER_SECONDS,
+        )  # fmt: skip
+    if score_seed and observation_scope == "predicted":
+        play_shots = [
+            (float(row["t_start"]), float(row["t_end"]))
+            for row in read_csv_rows(out_dir / "shot_views_v1.csv")
+            if float(row["play"]) >= 0.5
+        ]
+        attempts = seed_score_gaps(attempts, play_shots, score_change_times(score_runs), onsets)
+    if score_gap_rescue > 0:  # s1-capture-r2, default off (cv/pipeline/score_gap_rescue.py)
+        from cv.pipeline.score_gap_rescue import rescue
+
+        heads = start_scores
+        if second_start_model is not None:
+            second = second_start_model.predict_proba(
+                features if second_features is None else second_features
+            )[:, 1]
+            heads = np.maximum(heads, second)
+        if replay is not None and replay_veto > 0:
+            heads = np.where(replay < replay_veto, heads, 0.0)
+        attempts, _ = rescue(
+            attempts, times, heads, score_change_times(score_runs), threshold=score_gap_rescue
+        )
+    return attempts
 
 
 def save_head(path: Path, start_model, end_model, metadata: dict) -> None:
@@ -929,6 +1216,24 @@ def load_head(path: Path) -> dict:
 
     with path.open("rb") as handle:
         return pickle.load(handle)
+
+
+def load_start_head(path: Path):
+    """A start head from a serve-head bundle, or a point-capture r3 context head
+    (``cv.pipeline.serve_context``, bound to the span inside ``predict_span``)."""
+    import pickle
+
+    with Path(path).open("rb") as handle:
+        bundle = pickle.load(handle)
+    if bundle.get("schema") == "serve_context_head_v1":
+        return bundle["head"]
+    return bundle["start"]
+
+
+def _timeline(path: Path, out_dir: Path) -> dict:
+    from cv.pipeline.serve_context import load_timeline_head
+
+    return load_timeline_head(path).timeline(out_dir)
 
 
 def read_csv_rows(path: Path) -> list[dict]:
@@ -963,6 +1268,122 @@ def main() -> int:
         default="predicted",
         help="optional source context horizon; preserves tentative end prediction separately",
     )
+    parser.add_argument(
+        "--no-score-ceiling",
+        action="store_true",
+        help=f"do not end attempts at scoreboard changes ({SCORE_CEILING_SWITCH}=off)",
+    )
+    parser.add_argument(
+        "--end-onset-chain-gap",
+        type=float,
+        help=f"extend ends along audio onsets within this gap, seconds ({END_CHAIN_GAP_SWITCH})",
+    )
+    parser.add_argument(
+        "--score-seed",
+        action="store_true",
+        help=f"seed attempts in gaps with unexplained scoreboard changes ({SCORE_SEED_SWITCH}=on)",
+    )
+    parser.add_argument(
+        "--masked-start-rescue",
+        action="store_true",
+        help="start at the cut after a close-up whose start peak the play gate masked (off)",
+    )
+    parser.add_argument(
+        "--onset-start-threshold",
+        type=float,
+        default=0.0,
+        help="also accept play-view start peaks this high with a serve onset after (0 = off)",
+    )
+    parser.add_argument(
+        "--quiet-split",
+        type=float,
+        default=0.0,
+        help="split an attempt at an onset-free gap this long holding a point end and a new "
+        "serve (default 0 = off, see cv/pipeline/quiet_gap_split.py)",
+    )
+    parser.add_argument(
+        "--cut-carry",
+        action="store_true",
+        help="a start peak in the last second before a cut to a play view carries across the "
+        "cut instead of being dropped (point-capture r2, TENNIS_PC_CUT_CARRY; default off)",
+    )
+    parser.add_argument(
+        "--second-start-model",
+        type=Path,
+        help="second start head (point-capture r2 retrain); its peaks add starts (default off)",
+    )
+    parser.add_argument("--second-start-threshold", type=float, default=0.9)
+    parser.add_argument(
+        "--second-start-ungated",
+        action="store_true",
+        help="the second head may start an attempt on any view, not only play views",
+    )
+    parser.add_argument(
+        "--second-gap-fill-veto",
+        type=float,
+        default=0.0,
+        help="a sub-threshold gap-fill start needs the second head at this score within 1.5 s",
+    )
+    parser.add_argument(
+        "--silent-start-model",
+        type=Path,
+        help="start head for a match whose audio holds no onset (muted upload); ungated",
+    )
+    parser.add_argument("--silent-start-threshold", type=float, default=0.7)
+    parser.add_argument(
+        "--silent-end-model", type=Path, help="end head for a match whose audio holds no onset"
+    )
+    parser.add_argument("--silent-end-pad", type=float, default=2.5)
+    parser.add_argument(
+        "--second-lead-in-shot",
+        action="store_true",
+        help="the second head's 1 s lead stays inside the peak's camera shot (point-capture r3)",
+    )
+    parser.add_argument(
+        "--cut-bridge",
+        type=float,
+        default=0.0,
+        help="a start this many seconds or less before a cut carries across it, any view (r3)",
+    )
+    parser.add_argument(
+        "--toss-anchor",
+        type=float,
+        default=0.0,
+        help="move a start back to a second-head peak this high in the 6 s before it (r3)",
+    )
+    parser.add_argument(
+        "--timeline-model",
+        type=Path,
+        help="timeline view head (cv.pipeline.serve_context): live/replay per 2 fps frame (r3)",
+    )
+    parser.add_argument(
+        "--replay-veto",
+        type=float,
+        default=0.0,
+        help="no start head may start an attempt where the timeline replay probability is this "
+        "high (needs --timeline-model; r3)",
+    )
+    parser.add_argument(
+        "--score-gap-rescue",
+        type=float,
+        default=0.0,
+        help="start-head bar for one rescued attempt between consecutive board changes that "
+        "bracket no start (default 0 = off; cv/pipeline/score_gap_rescue.py)",
+    )
+    parser.add_argument(
+        "--toss-lead-in",
+        type=float,
+        default=0.0,
+        help="seconds an attempt starting at a cut from a close-up may start earlier (toss; "
+        "default 0 = off, see cv/pipeline/toss_lead_in.py)",
+    )
+    parser.add_argument(
+        "--clip-tail",
+        type=float,
+        default=0.0,
+        help="seconds an attempt ending inside a play-view shot may end later, up to the cut "
+        "(default 0 = off, see cv/pipeline/clip_tail_extension.py)",
+    )
     args = parser.parse_args()
     if args.action == "boxes":
         if args.weights is None:
@@ -987,7 +1408,52 @@ def main() -> int:
         end_threshold=bundle["metadata"]["end_threshold"],
         score_runs=args.score_runs,
         observation_scope=args.observation_scope,
+        score_ceiling=not args.no_score_ceiling,
+        end_chain_gap=args.end_onset_chain_gap,
+        score_seed=args.score_seed,
+        quiet_split=args.quiet_split,
+        masked_start_rescue=args.masked_start_rescue,
+        onset_start_threshold=args.onset_start_threshold,
+        cut_carry=args.cut_carry,
+        second_start_model=load_start_head(args.second_start_model)
+        if args.second_start_model
+        else None,
+        second_start_threshold=args.second_start_threshold,
+        second_ungated=args.second_start_ungated,
+        second_gap_fill_veto=args.second_gap_fill_veto if args.second_start_model else 0.0,
+        silent_start_model=load_start_head(args.silent_start_model)
+        if args.silent_start_model
+        else None,
+        silent_start_threshold=args.silent_start_threshold,
+        silent_end_model=load_head(args.silent_end_model)["end"] if args.silent_end_model else None,
+        silent_end_pad=args.silent_end_pad,
+        second_lead_in_shot=args.second_lead_in_shot,
+        cut_bridge=args.cut_bridge,
+        toss_anchor=args.toss_anchor,
+        timeline=_timeline(args.timeline_model, args.out) if args.timeline_model else None,
+        replay_veto=args.replay_veto if args.timeline_model else 0.0,
+        score_gap_rescue=args.score_gap_rescue,
     )
+    if args.quiet_split > 0:
+        n = sum(1 for a in attempts if a.get("quiet_split"))
+        attempts = [{k: v for k, v in a.items() if k != "quiet_split"} for a in attempts]
+        print(f"quiet split {args.quiet_split:g} s: {n} attempts are split parts")
+    if args.toss_lead_in > 0:
+        from cv.pipeline import toss_lead_in
+
+        shots = toss_lead_in.read_shots(args.out / "shot_views_v1.csv")
+        attempts = toss_lead_in.extend_toss_starts(attempts, shots, args.toss_lead_in)
+        moved = sum("toss_lead_in_seconds" in a for a in attempts)
+        attempts = [{k: v for k, v in a.items() if k != "toss_lead_in_seconds"} for a in attempts]
+        print(f"toss lead-in {args.toss_lead_in:g} s moved {moved} attempt starts")
+    if args.clip_tail > 0:
+        from cv.pipeline import clip_tail_extension, toss_lead_in
+
+        shots = toss_lead_in.read_shots(args.out / "shot_views_v1.csv")
+        attempts = clip_tail_extension.extend_clip_ends(attempts, shots, args.clip_tail)
+        moved = sum("clip_tail_seconds" in a for a in attempts)
+        attempts = [{k: v for k, v in a.items() if k != "clip_tail_seconds"} for a in attempts]
+        print(f"clip tail {args.clip_tail:g} s moved {moved} attempt ends")
     path = args.out / "serve_attempts_v1.csv"
     write_attempts(path, attempts)
     print(f"{len(attempts)} attempts -> {path}")

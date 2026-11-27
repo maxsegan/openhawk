@@ -52,7 +52,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from cv.pipeline import artifact_cache, provenance
+from cv.pipeline import artifact_cache, cadence_gate_bypass, provenance
 from cv.pipeline import event_wing_streak as streak
 from cv.pipeline.event_impulse_support import TrackSnapshot
 from cv.pipeline.provenance import file_record
@@ -487,7 +487,9 @@ class NativePictureSnapshot:
         cadence = self.cadence_audit.get((match_id, clip))
         if cadence is None:
             return held("missing_native_frame_cadence_audit")
-        if cadence.get("decision") != CONFIG["required_cadence_decision"]:
+        if cadence.get("decision") != CONFIG["required_cadence_decision"] and not (
+            cadence_gate_bypass.enabled() and cadence_gate_bypass.repeated_only(cadence)
+        ):
             return held(
                 "native_cadence_not_timing_usable", cadence_decision=cadence.get("decision")
             )

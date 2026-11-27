@@ -290,3 +290,163 @@ def test_tape_top_provenance_rejects_both_legacy_centerline_spellings() -> None:
     assert not camera_cal.net_source_is_tape_top("hough_net_centerline_fallback")
     assert not camera_cal.net_source_is_tape_top("observed_connected_tape_centerline_fallback")
     assert not camera_cal.net_source_is_tape_top("unavailable")
+
+
+def _washington_scene(*, tape: bool = True):
+    """A projected net whose tape lies on the far service line, under a bright slanted mesh."""
+    homography = np.array([[80.0, 2.0, 300.0], [1.0, 18.0, 420.0], [0.0001, 0.01, 1.0]])
+    projection = fixed_f_projection_from_ground(homography, 2000.0, w=1920, h=1080)
+    image = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+    image[:380] = 40  # a dark back wall whose base is a long one-sided edge
+    court_x = np.linspace(-1.0, camera_cal.COURT_W + 1.0, 400)
+    top = project(
+        projection,
+        np.c_[court_x, np.full_like(court_x, NET_Y), [net_height_at_x(x) for x in court_x]],
+    )
+    ground = project(projection, np.c_[court_x, np.full_like(court_x, NET_Y), 0 * court_x])
+    for (x, y_top), (_, y_ground) in zip(top, ground, strict=True):
+        image[int(round(y_top)) + 6 : int(round(y_ground)), int(round(x))] = 70  # mesh body
+        if tape:
+            image[int(round(y_top)) : int(round(y_top)) + 4, int(round(x))] = 235
+    for start in range(250, 1150, 15):  # bright mesh diagonals (slope 0.06)
+        cv2.line(image, (start, 520), (start + 400, 544), (200, 200, 200), 1)
+    # The far service line projects onto the tape at the centre (Washington), where the Hough
+    # route's service-line rejection discards the tape's own segments.
+    centre = top[np.abs(court_x - camera_cal.COURT_W / 2) < 2.2]
+    y = int(round(centre[len(centre) // 2, 1]))
+    cv2.line(image, (int(centre[0, 0]), y), (int(centre[-1, 0]), y), (235, 235, 235), 2)
+    return image, homography, projection
+
+
+def test_tape_profile_finds_the_cord_amid_mesh_wall_and_service_line() -> None:
+    image, homography, projection = _washington_scene()
+    evidence: dict = {}
+    observations = camera_cal.measure_net_band_profile(image, homography, evidence=evidence)
+    assert observations is not None, evidence
+    assert len(observations) >= camera_cal.TAPE_PROFILE_MIN_SAMPLES
+    # Each sample is measured in the image column of its ground point; compare with the drawn
+    # tape top in that column (the boundary above its first bright row).
+    court_x = np.linspace(-1.0, camera_cal.COURT_W + 1.0, 400)
+    drawn = project(
+        projection,
+        np.c_[court_x, np.full_like(court_x, NET_Y), [net_height_at_x(x) for x in court_x]],
+    )
+    for _, _, image_x, _, top_y in observations:
+        expected = np.round(np.interp(image_x, drawn[:, 0], drawn[:, 1])) - 0.5
+        # The straight service line overlapping the sagging tape may lift the top edge 2 px.
+        assert abs(top_y - expected) <= 2.5
+
+
+def test_tape_profile_without_tape_measures_nothing() -> None:
+    image, homography, _ = _washington_scene(tape=False)
+    assert camera_cal.measure_net_band_profile(image, homography) is None
+
+
+def test_tape_rescue_is_off_by_default_and_validated(monkeypatch) -> None:
+    monkeypatch.delenv(camera_cal.TAPE_RESCUE_ENV, raising=False)
+    assert camera_cal.tape_rescue_mode() == "off"
+    monkeypatch.setenv(camera_cal.TAPE_RESCUE_ENV, "profile")
+    assert camera_cal.tape_rescue_mode() == "profile"
+    monkeypatch.setenv(camera_cal.TAPE_RESCUE_ENV, "hough")
+    import pytest
+
+    with pytest.raises(ValueError):
+        camera_cal.tape_rescue_mode()
+    assert camera_cal.net_source_is_tape_top(camera_cal.TAPE_PROFILE_SOURCE)
+
+
+def test_tape_rescue_takes_focal_from_ground_and_uses_tape_as_witness(monkeypatch) -> None:
+    image, homography, projection = _washington_scene()
+    observations = camera_cal.measure_net_band_profile(image, homography)
+    assert observations is not None
+    # Focal from the ground self-calibration; the scene was drawn at 2000 px.
+    monkeypatch.setattr(
+        camera_cal, "intrinsic_projection_from_ground", lambda *a, **k: (projection, 2000.0)
+    )
+    P, _, evidence = camera_cal.rescue_projection_from_tape_profile(
+        image, homography, w=1920, h=1080
+    )
+    assert P is not None and evidence["reason"] == "direct"
+    assert evidence["net_residual_px"] < 3.0
+    # A ground focal the tape contradicts is refused by the witness.
+    wrong = fixed_f_projection_from_ground(homography, 600.0, w=1920, h=1080)
+    monkeypatch.setattr(
+        camera_cal, "intrinsic_projection_from_ground", lambda *a, **k: (wrong, 600.0)
+    )
+    P, _, evidence = camera_cal.rescue_projection_from_tape_profile(
+        image, homography, w=1920, h=1080
+    )
+    assert P is None and evidence["reason"] in ("tape_witness_rejected", "focal_implausible")
+    # An implausible camera distance is refused whatever the tape says.
+    monkeypatch.setattr(
+        camera_cal, "intrinsic_projection_from_ground", lambda *a, **k: (projection, 38000.0)
+    )
+    P, _, evidence = camera_cal.rescue_projection_from_tape_profile(
+        image, homography, w=1920, h=1080
+    )
+    assert P is None and evidence["reason"] == "focal_implausible"
+
+
+def _painted_court_scene():
+    """Blue court with white painted lines drawn from a known court -> image homography, and a
+    tape band whose top edge is the projected regulation cord."""
+    image, homography, projection = _washington_scene()
+    image[380:] = (150, 90, 40)  # saturated blue surface: the line response keeps only paint
+    for _, a, b in camera_cal.WITNESS_LINES_M:
+        court = np.float32([[a, b]])
+        (p, q) = cv2.perspectiveTransform(court, homography)[0]
+        cv2.line(
+            image,
+            tuple(np.round(p).astype(int)),
+            tuple(np.round(q).astype(int)),
+            (245, 245, 245),
+            3,
+        )
+    court_x = np.linspace(-1.0, camera_cal.COURT_W + 1.0, 800)
+    top = project(
+        projection,
+        np.c_[court_x, np.full_like(court_x, NET_Y), [net_height_at_x(x) for x in court_x]],
+    )
+    for x, y in top:
+        image[int(np.ceil(y)) : int(np.ceil(y)) + 4, int(round(x))] = 235
+    return image, homography, projection
+
+
+def test_tape_rescue_witnessed_mode_is_valid(monkeypatch) -> None:
+    monkeypatch.setenv(camera_cal.TAPE_RESCUE_ENV, "witnessed")
+    assert camera_cal.tape_rescue_mode() == "witnessed"
+
+
+def test_rescue_witness_passes_a_camera_on_the_paint_and_tape() -> None:
+    image, homography, projection = _painted_court_scene()
+    passed, evidence = camera_cal.rescue_witness(image, homography, projection)
+    assert evidence["anchor"]["measured_halves"] >= camera_cal.WITNESS_MIN_HALVES
+    assert evidence["anchor"]["half"] <= 1.5, evidence["anchor"]
+    assert passed, evidence
+
+
+def test_rescue_witness_refuses_an_anchor_one_band_off_the_paint() -> None:
+    image, homography, projection = _painted_court_scene()
+    # The court model slides 6 px down the picture: every line is a band off its paint.
+    shifted = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 6.0], [0.0, 0.0, 1.0]]) @ homography
+    passed, evidence = camera_cal.rescue_witness(image, shifted, projection)
+    assert not passed and evidence["reason"] == "anchor_paint"
+    assert evidence["anchor"]["half"] > camera_cal.WITNESS_ANCHOR_MAX_PX
+
+
+def test_rescue_witness_refuses_a_cord_off_the_tape_at_one_end() -> None:
+    image, homography, projection = _painted_court_scene()
+    cord = camera_cal.cord_end_offsets(image, projection)
+    assert abs(cord["left"]) <= 1.0 and abs(cord["right"]) <= 1.0, cord
+    # Erase the tape over the right quarter and redraw it 8 px higher: the right end is off.
+    court_x = np.linspace(camera_cal.COURT_W - 2.74, camera_cal.COURT_W + 1.0, 300)
+    top = project(
+        projection,
+        np.c_[court_x, np.full_like(court_x, NET_Y), [net_height_at_x(x) for x in court_x]],
+    )
+    for x, y in top:
+        column = int(round(x))
+        image[int(np.ceil(y)) : int(np.ceil(y)) + 4, column] = 70
+        image[int(np.ceil(y)) - 8 : int(np.ceil(y)) - 4, column] = 235
+    passed, evidence = camera_cal.rescue_witness(image, homography, projection)
+    assert not passed and evidence["reason"] == "cord_end", evidence["cord"]

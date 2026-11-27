@@ -196,8 +196,13 @@ def checked_final_state(result: dict, seed: list) -> None:
     binding = result["final_state_binding"]
     if binding.get("schema") != "labeled_s6_final_state_binding_v1":
         raise ValueError("final state binding schema required")
+    from cv.pipeline import s6_terminal_waiver
+
     for name in ("parameters", "measurement", "verdict", "net_response", "evaluation_context"):
         if binding.get("sha256", {}).get(name) != value_sha256(result[name]):
+            # TENNIS_S6_TERMINAL_WAIVER: a recorded, hash-chained final-flight waiver of the bound verdict.
+            if name == "verdict" and s6_terminal_waiver.waived_verdict_ok(result):
+                continue
             raise ValueError(f"final {name} differs from invocation binding")
     from cv.pipeline import s6_first_contact_role
 
@@ -943,7 +948,8 @@ def checked_contact_component_output(result, search, contract):
     if (
         result["verdict"].get("complete_point") is not False
         or reconstruction.get("scope") != contract
-        or reconstruction.get("complete_original_source") is not False
+        or reconstruction.get("complete_original_source")
+        is not (contract.get("complete_original_source") is True)
         or reconstruction.get("local_to_original") != component["local_to_original"]
         or result.get("preparation", {}).get("contact_component_scope") != contract
         or len(scene["contact_frames"]) != boundaries
@@ -1065,6 +1071,13 @@ def checked_observation_scope(result: dict, search: dict, packet: dict, labels: 
             raise ValueError("exported unresolved tail must keep its unknown terminal ground count")
 
 
+def _stitched_whole_source(scope: dict) -> bool:
+    """A component-stitch contract over the whole original source (``TENNIS_S6_STITCH``)."""
+    return (
+        scope.get("component_stitch") is not None and scope.get("complete_original_source") is True
+    )
+
+
 def contact_prefix_context(
     result: dict,
     scope: dict,
@@ -1090,7 +1103,7 @@ def contact_prefix_context(
     boundary = "supplied_end" if track_terminal else "original_contact"
     if (
         scope.get("right_boundary_kind") != boundary
-        or scope.get("complete_original_source") is not False
+        or scope.get("complete_original_source") is not _stitched_whole_source(scope)
         or scope.get("physical_ending") is not None
         or not isinstance(horizon, (int, float))
         or not math.isfinite(horizon)
@@ -1130,7 +1143,7 @@ def contact_prefix_context(
         "source_native_window": list(scope["native_window"]),
         "source_ending_frame": scope.get("original_owner_end_frame"),
         "source_ending_kind": scope.get("original_ending_kind"),
-        "complete_original_source": False,
+        "complete_original_source": _stitched_whole_source(scope),
         "retained_original_flight_indices": list(scope["retained_flight_indices"]),
         "unresolved_original_flight_count": scope["unresolved_original_flight_count"],
         "scope": (
@@ -1228,7 +1241,10 @@ def competitive_context(
             track_terminal=bool(component_scope.get("terminal_track_endpoint")),
         )
         view["scope"] = (
-            "Independent original contact component; all original gaps remain unresolved."
+            "One joint fit over every original flight (component stitch); the competitive "
+            "ending stays unresolved."
+            if _stitched_whole_source(component_scope)
+            else "Independent original contact component; all original gaps remain unresolved."
         )
         return view
     prefix_scope = contact_prefix_scope(result)
@@ -2038,6 +2054,52 @@ def export_component_source(row, result_path, manifest_path, out, data_root, rep
             if name in child:
                 child["component_" + name] = child.pop(name)
         children.append(child)
+    # A failed-component split child whose flight the source verdict emitted is a scene of its
+    # own: its accepted fit, not the component scene's rejected one, is the published flight.
+    emitted = {
+        (f.get("component_index"), f.get("local_flight_index"))
+        for f in result["verdict"].get("flights") or []
+        if f.get("split_fallback") and f.get("emitted")
+    }
+    for record in (result.get("split_fallback") or {}).get("records") or []:
+        if (record["component_index"], record["local_flight_index"]) not in emitted:
+            continue
+        child_manifest_path = legacy._verify_binding(record["manifest"], data_root, repo)
+        child_manifest = legacy._read_json(child_manifest_path)
+        child_result_path = legacy._verify_binding(record["result_binding"], data_root, repo)
+        child = export_case(
+            child_manifest["rows"][0],
+            child_result_path,
+            child_manifest_path,
+            out,
+            data_root,
+            repo,
+            run_label,
+        )
+        # The split child keeps its parent's component index; its own contract carries the
+        # one-flight mapping, and (component index, local flight) is its span key.
+        component = record["contract"]["component"]
+        if (
+            component.get("component_index") != record["component_index"]
+            or component.get("split_local_flight_index") != record["local_flight_index"]
+            or component.get("original_flight_indices") != [record["original_flight_index"]]
+        ):
+            raise ValueError("split record differs from its own contract component")
+        child.update(
+            parent_source_key=row["key"],
+            source_group=COMPONENT_GROUP,
+            component_index=record["component_index"],
+            split_local_flight_index=record["local_flight_index"],
+            split_original_flight_index=record["original_flight_index"],
+            split_fallback=True,
+            span_key=f"{record['component_index']}.{record['local_flight_index']}",
+            local_to_original=deepcopy(component["local_to_original"]),
+            count_in_source_denominator=False,
+        )
+        for name in ("accepted_flights", "flight_count", "declared_flights"):
+            if name in child:
+                child["component_" + name] = child.pop(name)
+        children.append(child)
     # Source video/roster and each component use separate geometry arrays. No
     # parent trajectory or interpolation connects the independent parameter sets.
     entry = export_observation_only(
@@ -2065,6 +2127,42 @@ def export_component_source(row, result_path, manifest_path, out, data_root, rep
         label=f"{row['key']} · source overview; independent contact components",
     )
     return entry
+
+
+def frozen_policy(policy: dict, result: dict, result_path: Path) -> dict:
+    """The policy a case's invocation must match: the frozen run's, plus exactly one declared
+    delta when ``TENNIS_S6_CONTRACT_RECOVERY=pose`` re-ran the case on the no-pose path.
+
+    The retry is accepted only through its receipt: route and delta are the pose route's
+    (``missing_player_position=abstain``), and the retry job in the stage run is the first
+    job with only that policy key changed, bound by the receipt's sha256 (receipts written
+    before the hash existed are bound by that job content alone). Any other policy change
+    still fails the invocation check. Without this the whole match failed at portal export.
+    """
+    recovery = result.get("contract_recovery")
+    if not recovery or recovery.get("class") != "pose":
+        return policy
+    delta = {"missing_player_position": "abstain"}
+    if (
+        recovery.get("route") != "missing_player_position=abstain"
+        or recovery.get("policy_delta", delta) != delta
+    ):
+        raise ValueError("pose contract recovery declares an unknown policy delta")
+    run = result_path.resolve().parents[2]
+    key = result["key"]
+    binding = recovery.get("job") or {"path": f"jobs/{key}__pose_abstain.json"}
+    job_path, first_path = run / binding["path"], run / "jobs" / f"{key}.json"
+    if job_path.parent != first_path.parent or not job_path.is_file() or not first_path.is_file():
+        raise ValueError("pose contract recovery retry job is missing")
+    if (
+        "sha256" in binding
+        and hashlib.sha256(job_path.read_bytes()).hexdigest() != binding["sha256"]
+    ):
+        raise ValueError("pose contract recovery retry job differs from its receipt")
+    job, first = legacy._read_json(job_path), legacy._read_json(first_path)
+    if job != first | {"policy": first["policy"] | delta}:
+        raise ValueError("pose contract recovery retry job differs from the frozen run")
+    return policy | delta
 
 
 def export_case(
@@ -2119,6 +2217,7 @@ def export_case(
         ):
             raise ValueError("component policy passthrough differs from original source scope")
         manifest = manifest | {"policy": manifest["policy"] | {"contact_components": "off"}}
+    manifest = manifest | {"policy": frozen_policy(manifest["policy"], result, result_path)}
     if invocation["inputs"] != row or invocation["policy"] != manifest["policy"]:
         raise ValueError("invocation differs from frozen run inputs or policy")
     net_policy = checked_net_policy(result, search, invocation, manifest)
@@ -2378,6 +2477,20 @@ def export_case(
             "cold_search": True,
             "net_collision_policy": net_policy,
             **({"passive_bounce_response": passive_policy} if passive_policy != "off" else {}),
+            **({"rifle_spin": result["rifle_spin"]} if result.get("rifle_spin") else {}),
+            **(
+                {
+                    "launch_spin_by_flight": [
+                        flight.get("launch_spin")
+                        for flight in (result.get("measurement") or {}).get("dense_flights") or []
+                    ]
+                }
+                if any(
+                    "launch_spin" in flight
+                    for flight in (result.get("measurement") or {}).get("dense_flights") or []
+                )
+                else {}
+            ),
             **(
                 {
                     "contact_prefix_scope": {

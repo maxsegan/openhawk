@@ -340,7 +340,12 @@ def vllm_servers(commands: dict[int, list[str]], log_dir: Path):
             processes.append(
                 subprocess.Popen(
                     command,
-                    env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)},
+                    # an ordinary CUDA context even under TENNIS_GPU_MPS=on (cv.pipeline.gpu_mps):
+                    # the MPS daemon serves the stages and the fit server, not the VLMs
+                    env={
+                        **{k: v for k, v in os.environ.items() if not k.startswith("CUDA_MPS_")},
+                        "CUDA_VISIBLE_DEVICES": str(gpu),
+                    },
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,

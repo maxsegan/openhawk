@@ -63,15 +63,37 @@ OUT_OF_ORDER = os.environ.get("TENNIS_NVDEC_OUT_OF_ORDER", "drop")
 # ffmpeg does on the CPU path (``on``, default) or not (``off``, rollback: indices 2 early at
 # a 0.033 s video start).
 START_PAD = os.environ.get("TENNIS_NVDEC_START_PAD", "on")
+# How a decoded picture reaches ffmpeg: ``device`` (default) re-plans Y/U/V on the card and
+# copies the planar picture to the host (four GPU operations per picture); ``host`` copies the
+# NV12 picture to the host once and de-interleaves the chroma there (same bytes). On a card
+# whose SMs other stages keep busy every GPU operation waits for a time slice, so ``host``
+# makes the all-frames feeds (shot boundaries, point extraction) several times faster.
+FEED = os.environ.get("TENNIS_NVDEC_FEED", "device").strip().lower()
+
+
+SWITCH = "TENNIS_VIDEO_DECODE"
 
 
 def requested_gpu() -> int | None:
-    """GPU for NVDEC when the switch is on, else None."""
-    value = os.environ.get("TENNIS_VIDEO_DECODE", "cpu").strip().lower()
+    """GPU for NVDEC when the switch is on, else None.
+
+    ``TENNIS_NVDEC_CARD=<physical index>`` (throughput only; unset by default): decode on that
+    card whenever this process can see it (its position in ``CUDA_VISIBLE_DEVICES``), e.g. the
+    scoreboard card, whose SMs are mostly idle, instead of a card whose SMs other stages keep
+    busy, where every decoded picture waits for a GPU time slice (~400 instead of ~1,600 fps).
+    A process that cannot see it (a leased stage) decodes as before. NVDEC output does not
+    depend on the card."""
+    value = os.environ.get(SWITCH, "cpu").strip().lower()
     if not value.startswith("nvdec"):
         return None
     _, _, gpu = value.partition(":")
-    return int(gpu or os.environ.get("TENNIS_NVDEC_GPU", "0"))
+    if gpu:
+        return int(gpu)
+    card = os.environ.get("TENNIS_NVDEC_CARD", "").strip()
+    visible = [d.strip() for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+    if card and card in visible:
+        return visible.index(card)
+    return int(os.environ.get("TENNIS_NVDEC_GPU", "0"))
 
 
 def _note(key: str, message: str, kind: str | None = None) -> None:
@@ -381,11 +403,23 @@ def _feed(plan_: _Plan, info: SourceInfo, gpu: int, stdin) -> None:
     import av
     import torch
 
+    import numpy as np
+
     decoder = _decoder(plan_.video, gpu, info)
     W, H = info.width, info.height
     size = W * H
-    device_buffer = torch.empty(size * 3 // 2, dtype=torch.uint8, device=decoder.device)
+    host_feed = FEED == "host"
+    device_buffer = (
+        None if host_feed else torch.empty(size * 3 // 2, dtype=torch.uint8, device=decoder.device)
+    )
     host = torch.empty(size * 3 // 2, dtype=torch.uint8, pin_memory=True)
+    if host_feed:
+        nv12_host = torch.empty((H + H // 2, W), dtype=torch.uint8, pin_memory=True)
+        planar = host.numpy()
+        y_plane = planar[:size].reshape(H, W)
+        u_plane = planar[size : size + size // 4].reshape(H // 2, W // 2)
+        v_plane = planar[size + size // 4 :].reshape(H // 2, W // 2)
+        nv12_view = nv12_host.numpy()
     muxer = av.open(stdin, "w", format="nut")
     stream = muxer.add_stream("rawvideo", rate=info.rate)
     stream.width, stream.height, stream.pix_fmt = W, H, "yuv420p"
@@ -398,11 +432,20 @@ def _feed(plan_: _Plan, info: SourceInfo, gpu: int, stdin) -> None:
 
     def send(pts: int, nv12) -> None:
         with torch.cuda.device(decoder.device):
-            device_buffer[:size].view(H, W).copy_(nv12[:H])
-            uv = nv12[H : H + H // 2].view(H // 2, W // 2, 2)
-            device_buffer[size : size + size // 4].view(H // 2, W // 2).copy_(uv[..., 0])
-            device_buffer[size + size // 4 :].view(H // 2, W // 2).copy_(uv[..., 1])
-            host.copy_(device_buffer)
+            if host_feed:
+                # One device-to-host copy of the NV12 picture; the chroma is de-interleaved
+                # on the CPU into the same planar bytes the device path builds.
+                nv12_host.copy_(nv12[: H + H // 2])
+                np.copyto(y_plane, nv12_view[:H])
+                uv = nv12_view[H:].reshape(H // 2, W // 2, 2)
+                np.copyto(u_plane, uv[..., 0])
+                np.copyto(v_plane, uv[..., 1])
+            else:
+                device_buffer[:size].view(H, W).copy_(nv12[:H])
+                uv = nv12[H : H + H // 2].view(H // 2, W // 2, 2)
+                device_buffer[size : size + size // 4].view(H // 2, W // 2).copy_(uv[..., 0])
+                device_buffer[size + size // 4 :].view(H // 2, W // 2).copy_(uv[..., 1])
+                host.copy_(device_buffer)
         packet = av.Packet(host.numpy())
         packet.pts = packet.dts = pts - plan_.shift
         packet.duration = frame_ticks
@@ -416,9 +459,11 @@ def _feed(plan_: _Plan, info: SourceInfo, gpu: int, stdin) -> None:
         return int(value + Fraction(1, 2)) if value >= 0 else -int(-value + Fraction(1, 2))
 
     last = None  # latest pts fed; NUT refuses a timestamp that does not increase
+    reached_end = False
     try:
         for pts, nv12 in decoder.frames_from(plan_.first_pts):
             if plan_.end_pts is not None and pts >= plan_.end_pts:
+                reached_end = True
                 break
             # A splice can present one picture behind the clock (Etcheverry-Atmane: 2400.03 s
             # after 2406.02 s); muxing it raised here and ended the feed early with exit 0.
@@ -461,13 +506,52 @@ def _feed(plan_: _Plan, info: SourceInfo, gpu: int, stdin) -> None:
         if held is not None:
             send(*held)
         muxer.close()
-    except (BrokenPipeError, ValueError, OSError):
+        if not reached_end:
+            _check_stream_end(plan_, info, last)
+    except BrokenPipeError:
         pass  # ffmpeg stopped reading (-frames:v reached) or failed; its exit code reports it
+    except (ValueError, OSError) as error:
+        # ffmpeg's exit code does not report this: it sees its input end and exits 0 with a
+        # short output (recorded so a short read has a cause; callers check their coverage).
+        _note(
+            f"feed:{plan_.video}:{type(error).__name__}",
+            f"feed ended early at pts {last} ({type(error).__name__}: {error})",
+            "feed_ended_early",
+        )
     finally:
         try:
             stdin.close()
         except OSError:
             pass
+
+
+#: A decode that ends this many seconds before the stream's end (or the plan's, if earlier) is
+#: recorded as ``decode_ended_early``.
+EARLY_END_SECONDS = 30.0
+
+
+def _check_stream_end(plan_: _Plan, info: SourceInfo, last: int | None) -> None:
+    """Record a decoder that ran out of pictures well before the stream's end (diagnostic only)."""
+    try:
+        import av
+
+        with av.open(plan_.video) as container:
+            stream = container.streams.video[0]
+            if stream.duration is None:
+                return
+            end = int(stream.start_time or 0) + int(stream.duration)
+    except Exception:  # noqa: BLE001 - a diagnostic must never fail the feed
+        return
+    if plan_.end_pts is not None:
+        end = min(end, plan_.end_pts)
+    reached = plan_.first_pts if last is None else last  # source pts, as the decoder gives them
+    short = float((end - reached) * info.time_base)
+    if short > EARLY_END_SECONDS:
+        _note(
+            f"eos:{plan_.video}",
+            f"decoder ended {short:.1f} s before the stream's end (pts {reached} of {end})",
+            "decode_ended_early",
+        )
 
 
 def _nvdec_plan(command: list[str], kwargs: dict):

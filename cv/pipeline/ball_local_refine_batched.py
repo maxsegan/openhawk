@@ -132,6 +132,20 @@ def _crop_uint8(
 _DECODED_LAST: dict[int, dict] = {}
 
 
+def _gpu_decoder(device: int):
+    """``TENNIS_BALL_DECODE=nvjpeg`` (default ``cv2``): the NVJPG decoder on ``device``
+    (``gpu_jpeg``, byte-identical to ``cv2.imread``), or None where it cannot run."""
+    if os.environ.get("TENNIS_BALL_DECODE", "cv2") != "nvjpeg":
+        return None
+    from cv.experiments.gpu_decode import gpu_jpeg
+    from cv.pipeline import switch_fallbacks
+
+    decoder = gpu_jpeg.open_decoder(int(device))
+    if decoder is None:
+        switch_fallbacks.record("TENNIS_BALL_DECODE", "nvjpeg_unavailable", f"cuda:{device}")
+    return decoder
+
+
 def _prepare_batch_uint8(
     chunk: list[RecoveryRegion],
     contexts: tuple[tuple[tuple[int, ...], int], ...],
@@ -139,6 +153,7 @@ def _prepare_batch_uint8(
     frames_dir: Path,
     artifact_size: res.FrameSize,
     executor: ThreadPoolExecutor,
+    decoder=None,
 ):
     import torch
 
@@ -155,7 +170,12 @@ def _prepare_batch_uint8(
     missing = [key for key in keys if key not in previous]
     paths = [frames_dir / clip / f"f_{frame:04d}.jpg" for clip, frame in missing]
     decoded = {key: previous[key] for key in keys if key in previous}
-    decoded.update(zip(missing, executor.map(_read_jpeg, paths), strict=True))
+    if decoder is None:
+        decoded.update(zip(missing, executor.map(_read_jpeg, paths), strict=True))
+    else:
+        for start in range(0, len(paths), 64):  # bounded pinned host memory per call
+            pictures = decoder.decode_paths(paths[start : start + 64])
+            decoded.update(zip(missing[start : start + 64], pictures, strict=True))
     _DECODED_LAST[id(executor)] = decoded
 
     def prepare_region(region: RecoveryRegion) -> list[np.ndarray]:
@@ -376,6 +396,8 @@ def infer_region_batches_multi(
                 continue
         return False
 
+    decoder = _gpu_decoder(device)
+
     def produce() -> None:
         try:
             with ThreadPoolExecutor(
@@ -390,8 +412,9 @@ def infer_region_batches_multi(
                         reserve = _batch_reserve_bytes(chunk, contexts, frame_counts)
                         budget.wait_for_capacity(reserve, stop)
                         batch = _prepare_batch_uint8(
-                            chunk, contexts, frame_counts, frames_dir, artifact_size, executor
-                        )
+                            chunk, contexts, frame_counts, frames_dir, artifact_size, executor,
+                            decoder,
+                        )  # fmt: skip
                         budget.sample()
                         if not put((chunk, batch)):
                             return
@@ -447,7 +470,7 @@ def infer_region_batches_multi(
                     picked = torch.stack(
                         [raw[:, i, channel] for i, (_, channel) in enumerate(contexts)], dim=1
                     )
-                    outputs = picked.float().sigmoid().cpu().numpy()
+                    outputs = ball_trt.to_host(picked.float().sigmoid())
                 budget.sample()
                 return _rows_from_outputs(
                     chunk,

@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from cv.pipeline import gpu_lease
+from cv.pipeline import cadence_gate_bypass, gpu_lease
 from cv.pipeline.artifact_cache import (
     receipt_path,
     remove_receipt,
@@ -387,13 +387,61 @@ def accept_partial_timing_holds(
         holds = int(cadence["timing_holds"])
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
-    if points <= 0 or holds <= 0 or holds >= points:
+    if points <= 0 or holds <= 0:
         return None
-    return {
+    bypass = cadence_gate_bypass.enabled()
+    context = timing_hold_context(args.match)
+    if bypass:
+        # Development only: a fully-held reel proceeds whatever the reel count or the
+        # whole-match context says; held points stay held downstream and the use is recorded.
+        pass
+    elif context is not None:
+        # A panel reel is a few points cut from a whole match; whether the whole source is
+        # unusable is the match-level decision, which the context carries.
+        if not context["production_proceeds"]:
+            return None
+    elif holds >= points:
+        return None
+    disposition = {
         "timing_usable_points": points - holds,
         "timing_held_points": holds,
         "policy": "preserve_native_timestamps_and_exclude_held_points_downstream",
+        **(
+            {
+                "cadence_gate_bypass": cadence_gate_bypass.record(
+                    "run_contacts_pipeline.frame_cadence", fully_held_reel=holds >= points
+                )
+            }
+            if bypass
+            else {}
+        ),
     }
+    if context is not None:
+        disposition["whole_match_context"] = context
+    return disposition
+
+
+#: Default unset. Path to a ``whole_match_cadence_context_v1`` JSON for this match, written by a
+#: panel harness that runs a few points cut from a whole match
+#: (cv/experiments/next_pin_r2/cadence_context.py). When set, the fully-held-source refusal
+#: follows the context's match-level ``production_proceeds`` instead of the reel's own count.
+#: Held points stay held downstream either way. Production never sets it.
+TIMING_HOLD_CONTEXT_SWITCH = "TENNIS_TIMING_HOLD_CONTEXT"
+
+
+def timing_hold_context(match_id: str) -> dict | None:
+    path = os.environ.get(TIMING_HOLD_CONTEXT_SWITCH)
+    if not path:
+        return None
+    with open(path) as handle:
+        context = json.load(handle)
+    if context.get("schema") != "whole_match_cadence_context_v1":
+        raise ValueError(f"{path}: not a whole_match_cadence_context_v1 record")
+    if context.get("match_id") != match_id:
+        raise ValueError(f"{path}: context is for {context.get('match_id')!r}, not {match_id!r}")
+    if not isinstance(context.get("production_proceeds"), bool):
+        raise ValueError(f"{path}: production_proceeds must be a boolean")
+    return {"path": os.path.abspath(path), **context}
 
 
 def main() -> int:

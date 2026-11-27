@@ -47,6 +47,7 @@ from cv.pipeline.automatic_ball_track import (
 from cv.pipeline.event_time_distribution import TIME_BINS, TIME_RADIUS
 from cv.pipeline.provenance import file_record, file_sha256
 from cv.pipeline import cuda_blocking_sync
+from cv.pipeline import event_sequence_stride
 
 CLASSES = ("none", "contact", "bounce", "net_hit")
 # Abstention operating points, fitted on the development broadcasts only and
@@ -1142,6 +1143,11 @@ def runtime_calibration_identity(
         deviations["native_net_evidence"] = {"reference": False, "requested": True}
     if settings.get("native_streak_fallback", False):
         deviations["native_streak_fallback"] = {"reference": False, "requested": True}
+    if settings.get("sequence_stride"):
+        deviations["sequence_stride"] = {
+            "reference": None,
+            "requested": settings["sequence_stride"],
+        }
     return {
         "schema": "event_runtime_calibration_identity_v1",
         "checkpoint": model,
@@ -1514,6 +1520,11 @@ def run(
             **({"native_net_evidence": True} if native_net_evidence else {}),
             **({"native_ground_evidence": True} if native_ground_evidence else {}),
             **({"live_shot_camera": True} if live_shot_camera else {}),
+            **(
+                {"sequence_stride": event_sequence_stride.configuration()}
+                if event_sequence_stride.enabled()
+                else {}
+            ),
             **transport_args,
             **track_args,
         },
@@ -1553,6 +1564,15 @@ def run(
     }
     store = stores[0] if len(stores) == 1 else MergedCropStore(stores)
     rows = np.arange(len(store.clips()))
+    if event_sequence_stride.enabled():
+        # Strided rows' time head speaks in sequence positions: back to native frames, and
+        # the per-bin distribution (model frame grid) is not persisted for them.
+        prediction["time_offset"], strided = event_sequence_stride.scale_time_offsets(
+            prediction["time_offset"], store.broadcasts(), fps
+        )
+        if strided:
+            for key in timing.KEYS:
+                prediction.pop(key, None)
     # Persist the classifier row space consumed by event_paths.  Keeping this
     # beside every default emission receipt avoids a second GPU replay and,
     # more importantly, binds alternative-path decoding to the exact pixels

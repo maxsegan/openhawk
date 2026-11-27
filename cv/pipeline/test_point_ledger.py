@@ -141,9 +141,7 @@ def test_serve_mode_emits_one_row_per_attempt_with_the_score_it_was_played_on() 
 def test_serve_mode_without_a_score_decode_still_emits_attempts() -> None:
     from cv.pipeline.point_ledger import build_scored_ledger
 
-    rows = build_scored_ledger(
-        [{"rally_t_start": "5.0", "rally_t_end": "9.0"}], [], [], peak_z=5.0
-    )
+    rows = build_scored_ledger([{"rally_t_start": "5.0", "rally_t_end": "9.0"}], [], [], peak_z=5.0)
 
     assert len(rows) == 1
     assert rows[0]["score_source"] == "none"
@@ -206,12 +204,18 @@ def test_the_lookahead_never_runs_past_the_end_of_the_rally() -> None:
 def test_a_state_resting_on_a_stale_read_is_withheld_not_guessed() -> None:
     from cv.pipeline.point_ledger import build_scored_ledger
 
-    attempts = [{"rally_t_start": "20.0", "rally_t_end": "24.0"},
-                {"rally_t_start": "50.0", "rally_t_end": "54.0"}]
+    attempts = [
+        {"rally_t_start": "20.0", "rally_t_end": "24.0"},
+        {"rally_t_start": "50.0", "rally_t_end": "54.0"},
+    ]
 
     rows = build_scored_ledger(
-        attempts, [], _decode_rows(), peak_z=5.0,
-        attach_lookahead_seconds=5.0, max_read_age_seconds=15.0,
+        attempts,
+        [],
+        _decode_rows(),
+        peak_z=5.0,
+        attach_lookahead_seconds=5.0,
+        max_read_age_seconds=15.0,
     )
 
     assert rows[0]["score_source"] == "score_grammar_v1"
@@ -226,9 +230,7 @@ def test_a_low_confidence_state_is_withheld_too() -> None:
 
     attempts = [{"rally_t_start": "20.0", "rally_t_end": "24.0"}]
 
-    rows = build_scored_ledger(
-        attempts, [], _decode_rows(), peak_z=5.0, min_confidence=0.95
-    )
+    rows = build_scored_ledger(attempts, [], _decode_rows(), peak_z=5.0, min_confidence=0.95)
 
     assert rows[0]["score_source"] == "abstained"
 
@@ -554,3 +556,150 @@ def test_point_rows_are_still_available_behind_the_flag(monkeypatch, tmp_path) -
     assert rows[0]["rally_t_end"] == "40.0"
     assert "attempt_role" not in rows[0]
     assert report["rows"] == "points"
+
+
+def _stale_rows() -> list[dict]:
+    """Board read at t=10 (age 0), then hidden: age grows one second per second."""
+    rows = []
+    for second in range(0, 80):
+        rows.append(
+            {
+                "t": str(float(second)), "server": "1", "sets_won_1": "0", "sets_won_2": "0",
+                "set_number": "1", "games_1": "2", "games_2": "0", "points_1": "0",
+                "points_2": "0", "completed_sets": "", "score_confidence": "1.0",
+                "read_age_seconds": str(float(max(0, second - 10))),
+            }
+        )  # fmt: skip
+    return rows
+
+
+def test_stale_score_bridge_is_off_by_default_and_attaches_when_no_attempt_intervenes() -> None:
+    from cv.pipeline.point_ledger import STALE_BRIDGE_SOURCE, build_scored_ledger
+
+    attempts = [{"rally_t_start": "2.0", "rally_t_end": "6.0"},
+                {"rally_t_start": "25.0", "rally_t_end": "31.0"}]  # fmt: skip
+    off = build_scored_ledger(attempts, [], _stale_rows(), peak_z=5.0)
+    assert off[1]["score_source"] == "abstained" and off[1]["games_1"] == ""
+    on = build_scored_ledger(attempts, [], _stale_rows(), peak_z=5.0, stale_bridge_max_age=120.0)
+    assert on[1]["score_source"] == STALE_BRIDGE_SOURCE
+    assert (on[1]["games_1"], on[1]["points_1"]) == ("2", "0")
+    assert on[0]["score_source"] == "score_grammar_v1"
+
+
+def test_stale_score_bridge_refuses_when_an_attempt_lies_after_the_read() -> None:
+    from cv.pipeline.point_ledger import build_scored_ledger
+
+    attempts = [{"rally_t_start": "12.0", "rally_t_end": "16.0"},
+                {"rally_t_start": "40.0", "rally_t_end": "46.0"}]  # fmt: skip
+    on = build_scored_ledger(attempts, [], _stale_rows(), peak_z=5.0, stale_bridge_max_age=120.0)
+    assert on[1]["score_source"] == "abstained"
+    late = [{"rally_t_start": "70.0", "rally_t_end": "76.0"}]
+    on = build_scored_ledger(late, [], _stale_rows(), peak_z=5.0, stale_bridge_max_age=30.0)
+    assert on[0]["score_source"] == "abstained"  # older than the bridge's own limit
+
+
+def _decoded(t: float, p1: str, p2: str, age: float = 0.0, games=(0, 0), server: int = 1) -> dict:
+    return {"t": str(t), "server": str(server), "sets_won_1": "0", "sets_won_2": "0",
+            "set_number": "1", "games_1": str(games[0]), "games_2": str(games[1]),
+            "points_1": p1, "points_2": p2, "completed_sets": "",
+            "score_confidence": "1.0", "read_age_seconds": str(age)}  # fmt: skip
+
+
+def _abstained(start: float, end: float) -> dict:
+    row = {"rally_t_start": str(start), "rally_t_end": str(end), "reasons": "serve_model",
+           "score_source": "abstained"}  # fmt: skip
+    row.update({column: "" for column in point_ledger.SCORE_COLUMNS})
+    return row
+
+
+def test_gap_fill_same_state_on_both_sides() -> None:
+    # board seen at 0 s (15-0), hidden, seen again at 100 s still 15-0: the attempt at 40 s
+    # was a fault, so it was played on 15-0
+    scores = [_decoded(0, "15", "0")] + [_decoded(t, "15", "0", age=t) for t in range(1, 100)]
+    scores.append(_decoded(100, "15", "0"))
+    rows = [_abstained(40, 50)]
+    assert point_ledger.fill_bracketed_gaps(rows, scores, attach_lookahead_seconds=3.0) == 1
+    assert (rows[0]["points_1"], rows[0]["points_2"]) == ("15", "0")
+    assert rows[0]["score_source"] == point_ledger.GAP_FILL_SOURCE
+
+
+def test_gap_fill_counts_points_on_a_unique_path() -> None:
+    # 15-0 before, 40-0 after: one player won both points; two attempts (two points) in between
+    scores = [_decoded(0, "15", "0"), _decoded(200, "40", "0")]
+    rows = [_abstained(40, 60), _abstained(120, 140)]
+    assert point_ledger.fill_bracketed_gaps(rows, scores, attach_lookahead_seconds=3.0) == 2
+    assert [(r["points_1"], r["points_2"]) for r in rows] == [("15", "0"), ("30", "0")]
+
+
+def test_gap_fill_abstains_when_the_path_or_the_count_is_ambiguous() -> None:
+    # 15-0 -> 30-15 can be won in either order; and a third attempt breaks the count
+    rows = [_abstained(40, 60), _abstained(120, 140)]
+    scores = [_decoded(0, "15", "0"), _decoded(200, "30", "15")]
+    assert point_ledger.fill_bracketed_gaps(rows, scores, attach_lookahead_seconds=3.0) == 0
+    rows = [_abstained(40, 60), _abstained(100, 110), _abstained(150, 160)]
+    scores = [_decoded(0, "15", "0"), _decoded(200, "40", "0")]
+    assert point_ledger.fill_bracketed_gaps(rows, scores, attach_lookahead_seconds=3.0) == 0
+
+
+def test_gap_fill_abstains_on_repeated_deuce() -> None:
+    # 40-40 before and after with an attempt ending in between: two points (Ad, back to deuce)
+    # or a fault, so the state of the attempt is ambiguous
+    scores = [_decoded(0, "40", "40"), _decoded(100, "40", "40")]
+    rows = [_abstained(40, 50)]
+    assert point_ledger.fill_bracketed_gaps(rows, scores, attach_lookahead_seconds=3.0) == 0
+
+
+# Hawk-Eye play-by-play (hawkeye/play_by_play/<id>_pbp.csv), one character per point in order:
+# the point winner and the server, as board rows (row 1 = the match's first server).  Both
+# matches hold 7-6 tiebreaks; MS086's third (deciding) set ends in one.
+HAWKEYE_TIEBREAK_MATCHES = {
+    "atp_courtvision_2025_352_MS034": (
+        "1211111212121211212112212112121121222111122221111212222122222221211221211222111122212121"
+        "121222222212111122112121212211112211222121111212222122111211221221111222221112121112122222",
+        "1111122222211111111112222222222222222111122221111222221111122221111111111222222222212211"
+        "221122122222111122222222222211112222221111112222221111111111222221111222211111121122112211",
+        ((6, 7), (6, 7)),
+    ),
+    "atp_courtvision_2026_403_MS086": (
+        "2211112221211111222121121122221111221221112121221122212112121211221222212222112222211211"
+        "2222111211222121211212211111221212112111222211212212111222211111212222211211111221111111"
+        "2212211112221221221222221211121121212121222",
+        "1111112222211112222221111122221111222221111122222222111111111111222221221122112222211111"
+        "2222111112222221111112222221111111111112222211111111112222211112222221111111122222211112"
+        "2222211112222211111122221111121122112211221",
+        ((6, 7), (6, 4), (6, 7)),
+    ),
+}
+
+
+def test_point_server_follows_hawkeye_through_tiebreaks(tmp_path) -> None:
+    from cv.pipeline import score_grammar as sg
+
+    rules = sg.MatchRules(best_of=3, deciding_tiebreak_target=7)
+    for match, (winners, servers, final) in HAWKEYE_TIEBREAK_MATCHES.items():
+        state = sg.ScoreState((), (0, 0), (0, 0), 1)
+        rows, tiebreak = [], set()
+        for index, (winner, server) in enumerate(zip(winners, servers, strict=True)):
+            row = {"pt": index + 1, **state.as_columns()}
+            rows.append(row)
+            assert point_ledger.row_point_server(row) == server, (match, index)
+            if state.in_tiebreak:
+                tiebreak.add(index)
+            state = sg.award_point(state, int(winner) - 1, rules)
+        assert state.completed == final
+        assert len(tiebreak) > 20
+        # the game-server column alone misses about half the tiebreak serves and nothing else
+        missed = {i for i, (r, s) in enumerate(zip(rows, servers)) if str(r["server"]) != s}
+        assert missed < tiebreak and len(missed) >= len(tiebreak) // 2 - 1
+        output = tmp_path / f"{match}.csv"
+        point_ledger.write_ledger(output, rows)
+        assert "".join(r["point_server"] for r in point_ledger.read_rows(output)) == servers
+
+
+def test_point_server_column_is_blank_without_a_state_and_switchable(tmp_path, monkeypatch) -> None:
+    rows = [{"pt": 1, "games_1": "", "server": ""}]
+    point_ledger.write_ledger(tmp_path / "on.csv", rows)
+    assert point_ledger.read_rows(tmp_path / "on.csv")[0]["point_server"] == ""
+    monkeypatch.setenv(point_ledger.ENV_POINT_SERVER, "off")
+    point_ledger.write_ledger(tmp_path / "off.csv", rows)
+    assert "point_server" not in point_ledger.read_rows(tmp_path / "off.csv")[0]

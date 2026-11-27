@@ -17,6 +17,9 @@ from cv.pipeline import s6_first_contact_role as role
 
 SCHEMA = "s6_original_contact_component_v1"
 SOURCE_FIELD = "contact_component_source"
+#: Default-off joint refit of adjacent accepted components (``s6_component_stitch``).
+STITCH_RECEIPT_FIELD = "component_stitch"
+STITCH_SCHEMA = "s6_component_stitch_v1"
 # Exact bookkeeping cuts (default off): no repeated whole-plan replay inside a binding the caller
 # has just validated, and no defensive deep copies of documents nobody mutates. Saved bytes,
 # receipts and decisions are unchanged; only aliasing differs. Rollback: unset or "off".
@@ -192,11 +195,20 @@ def _contract_from(plan: dict, component: dict) -> dict:
             if component.get(preparation.TERMINAL_TRACK_FIELD)
             else {}
         ),
-        complete_original_source=False,
+        # A stitch over every original slot (no unresolved slot) declares True; every other
+        # component contract, and a partial stitch, declares False.
+        complete_original_source=declares_complete_source(component),
         continuity_with_other_components=False,
         **(
             {preparation.SPLIT_RECEIPT_FIELD: _split_meta(component)}
             if "split_local_flight_index" in component
+            else {}
+        ),
+        # Present only on a stitched contract (TENNIS_S6_STITCH), so every
+        # ordinary and split contract stays byte-identical.
+        **(
+            {STITCH_RECEIPT_FIELD: _stitch_meta(component)}
+            if "stitch_component_indices" in component
             else {}
         ),
         # Present only where the original source carried leading evidence, so
@@ -209,6 +221,22 @@ def _contract_from(plan: dict, component: dict) -> dict:
             if plan.get("leading_physical_prefix")
             else {}
         ),
+    )
+
+
+def declares_complete_source(component: dict) -> bool:
+    """Whether a component contract declares the whole original source (stitch only)."""
+    return "stitch_component_indices" in component and component["complete_original_source"] is True
+
+
+def _stitch_meta(component: dict) -> dict:
+    members = list(component["stitch_component_indices"])
+    return dict(
+        schema=STITCH_SCHEMA,
+        first_component=members[0],
+        last_component=members[-1],
+        member_component_indices=members,
+        original_flight_indices=list(component["original_flight_indices"]),
     )
 
 
@@ -245,6 +273,12 @@ def _split_contract(plan: dict, parent_index: int, local_flight: int, component:
 
 
 def _expected_contract(plan: dict, attempt_contract: dict, packet, labels, cameras) -> dict:
+    stitch = attempt_contract.get(STITCH_RECEIPT_FIELD)
+    if stitch is not None:
+        return _contract_from(
+            plan,
+            preparation.stitch_component(plan, stitch["first_component"], stitch["last_component"]),
+        )
     split = attempt_contract.get(preparation.SPLIT_RECEIPT_FIELD)
     if split is None:
         return _contract(plan, attempt_contract["component"]["component_index"])
@@ -364,6 +398,31 @@ def bind(
     return _bind_attempt(plan, packet, labels, cameras, _contract(plan, index), refs)
 
 
+def bind_stitch(
+    plan: dict,
+    packet: dict,
+    labels: dict,
+    cameras: dict,
+    first: int,
+    last: int,
+    *,
+    validated=False,
+    refs: dict | None = None,
+) -> tuple[dict, dict]:
+    """Adjacent components ``first..last`` bound as one connected fit (plan not rewritten)."""
+    if not validated:
+        preparation.validate(
+            plan,
+            packet,
+            labels,
+            cameras,
+            observation_partition=plan["observation_partition"],
+            observation_fallback=plan["observation_fallback"],
+        )
+    contract = _contract_from(plan, preparation.stitch_component(plan, first, last))
+    return _bind_attempt(plan, packet, labels, cameras, contract, refs)
+
+
 def bind_split(
     plan: dict,
     packet: dict,
@@ -423,7 +482,7 @@ def validate(attempt: dict, labels: dict | None = None, report: dict | None = No
     split = contract.get(preparation.SPLIT_RECEIPT_FIELD)
     expected = (
         _expected_contract(plan, contract, receipt["packet"], receipt["labels"], receipt["cameras"])
-        if split is None
+        if split is None or contract.get(STITCH_RECEIPT_FIELD) is not None
         else _once(
             key,
             ("contract", split["parent_component_index"], split["local_flight_index"]),
@@ -509,8 +568,21 @@ def validate_inputs(attempt: dict, labels: dict, cameras: dict, partition: str) 
     )
     refs = raw if is_reference(raw) else None
 
+    stitch = contract.get(STITCH_RECEIPT_FIELD)
+
     def binding():
-        if split is None:
+        if stitch is not None:
+            expected, _ = bind_stitch(
+                source["plan"],
+                source["packet"],
+                source["labels"],
+                source["cameras"],
+                stitch["first_component"],
+                stitch["last_component"],
+                validated=validated,
+                refs=refs,
+            )
+        elif split is None:
             expected, _ = bind(
                 source["plan"],
                 source["packet"],
@@ -534,7 +606,9 @@ def validate_inputs(attempt: dict, labels: dict, cameras: dict, partition: str) 
         return expected["attempts"][0]
 
     what = (
-        ("binding", contract["component"]["component_index"])
+        ("stitch_binding", stitch["first_component"], stitch["last_component"])
+        if stitch is not None
+        else ("binding", contract["component"]["component_index"])
         if split is None
         else ("split_binding", split["parent_component_index"], split["local_flight_index"])
     )

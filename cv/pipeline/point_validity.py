@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from cv.pipeline import cadence_gate_bypass
+
 HARD_CAMERA_REASONS = {
     "court_geometry_invalid",
     "insufficient_input",
@@ -216,6 +218,15 @@ def compose_point_gate(
         if play_scope is not None:
             hard_camera = False
         hard_timing = cadence.get("decision") == "timing_hold"
+        # Development only (cadence_gate_bypass): a repeated-picture hold proceeds at native
+        # timestamps; clock gaps and epoch cuts stay held.
+        timing_bypassed = (
+            hard_timing
+            and cadence_gate_bypass.enabled()
+            and cadence_gate_bypass.repeated_only(cadence)
+        )
+        if timing_bypassed:
+            hard_timing = False
         tracking_arcs = list(track.get("arcs", []))
         retained_tracking_arcs = [arc for arc in tracking_arcs if arc.get("decision") == "retain"]
         held_tracking_arcs = [arc for arc in tracking_arcs if arc.get("decision") == "hold"]
@@ -257,6 +268,11 @@ def compose_point_gate(
                 "held_tracking_arc_count": len(held_tracking_arcs),
                 "frame_cadence_decision": cadence.get("decision"),
                 "active_duplicate_rate": cadence.get("active_duplicate_rate"),
+                **(
+                    {"cadence_gate_bypass": cadence_gate_bypass.record("point_validity")}
+                    if timing_bypassed
+                    else {}
+                ),
                 # Only a scoped point carries these; every other row keeps the
                 # exact field set the previous gate wrote.
                 **(

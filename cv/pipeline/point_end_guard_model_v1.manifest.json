@@ -1,0 +1,11 @@
+{
+ "schema": "point_end_guard_model_reference_v1",
+ "path": "processed/point-end-guard-20261024/RUNTIME_MODEL_v1.json",
+ "sha256": "9860cfbcb100df4a2e56e87c77795c5f2a6570f56b578310d8e8ef3ed28b990d",
+ "model_schema": "point_end_guard_trees_v1",
+ "threshold": 0.5212,
+ "features": 65,
+ "trees": 300,
+ "annotation_only_default": true,
+ "evaluation": "sealed validated: 16/35 non-play flagged, 1/439 active removed; cv/experiments/point_end_guard/REPORT.md"
+}

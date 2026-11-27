@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,7 @@ class DecoderConfig:
     rank_cost: float = 0.24
     score_cost: float = 0.55
     agreement_bonus: float = 1.2
+    independent_detector_agreement: bool = False
     speed_free: float = 55.0
     speed_scale: float = 24.0
     hard_speed_limit: float = 150.0
@@ -156,6 +158,22 @@ def merge_candidates(
     ]
 
 
+def agreement_count(candidate: Candidate, config: DecoderConfig) -> int:
+    """Count detector families once when the opt-in correlation correction is enabled.
+
+    WASB/TrackNet crops of one image are correlated hypotheses from the same model,
+    not independent votes. Preserve full provenance and all candidate locations.
+    Unknown stream names retain their distinct identities.
+    """
+    if not config.independent_detector_agreement:
+        return len(candidate.sources)
+    families = {
+        next((model for model in ("tracknetv2", "wasb") if model in source.lower()), source)
+        for source in candidate.sources
+    }
+    return len(families)
+
+
 def suppress_static_hotspots(
     frames: dict[int, list[Candidate]],
     config: DecoderConfig,
@@ -189,7 +207,7 @@ def suppress_static_hotspots(
     filtered = {}
 
     def has_motion_support(frame: int, candidate: Candidate) -> bool:
-        if len(candidate.sources) < 2:
+        if agreement_count(candidate, config) < 2:
             return False
         for direction in (-1, 1):
             frontier = [candidate]
@@ -197,7 +215,7 @@ def suppress_static_hotspots(
                 neighbors = [
                     neighbor
                     for neighbor in frames.get(frame + direction * step, [])
-                    if len(neighbor.sources) >= 2
+                    if agreement_count(neighbor, config) >= 2
                     and any(
                         _distance(prior, neighbor) <= config.hotspot_motion_step
                         for prior in frontier
@@ -244,22 +262,38 @@ def _velocity(
     return ((later.x - earlier.x) * scale, (later.y - earlier.y) * scale)
 
 
+#: ``TENNIS_BALL_CONSENSUS_UNARY_CACHE=on`` (cpu-per-match r2, default off): each candidate's
+#: unary cost and agreement count once per frame instead of once per beam path. The same
+#: expressions in the same order, so every cost and the selected path are identical.
+UNARY_CACHE = "TENNIS_BALL_CONSENSUS_UNARY_CACHE"
+
+
+def _unary_cost(candidate: Candidate, config: DecoderConfig) -> float:
+    unary = config.rank_cost * candidate.rank
+    unary += config.score_cost * (1.0 - min(max(candidate.score, 0.0), 1.0))
+    unary -= config.agreement_bonus * max(0, agreement_count(candidate, config) - 1)
+    return unary
+
+
 def _transition_cost(
     path: _Path,
     frame: int,
     candidate: Candidate,
     fps: float,
     config: DecoderConfig,
+    unary: float | None = None,
+    agreement: int | None = None,
 ) -> float:
-    unary = config.rank_cost * candidate.rank
-    unary += config.score_cost * (1.0 - min(max(candidate.score, 0.0), 1.0))
-    unary -= config.agreement_bonus * max(0, len(candidate.sources) - 1)
+    if unary is None:
+        unary = _unary_cost(candidate, config)
+    if agreement is None:
+        agreement = agreement_count(candidate, config)
     if path.last is None or path.last_frame is None:
         return unary + (config.restart_cost if path.steps else 0.0)
     if path.gap:
         if (
             path.gap >= config.reacquisition_reset_gap
-            and len(candidate.sources) >= config.reacquisition_min_sources
+            and agreement >= config.reacquisition_min_sources
         ):
             return unary + config.restart_cost
         unary += config.restart_cost
@@ -321,11 +355,18 @@ def select_consistent_path(
             steps=0,
         )
     ]
+    cached = os.environ.get(UNARY_CACHE, "off") == "on"
     for frame in ordered_frames:
         choices: list[Candidate | None] = [*frames.get(frame, []), None]
+        terms = [
+            (None, None)
+            if candidate is None or not cached
+            else (_unary_cost(candidate, config), agreement_count(candidate, config))
+            for candidate in choices
+        ]
         expanded = []
         for path in beam:
-            for candidate in choices:
+            for candidate, (unary, agreement) in zip(choices, terms):
                 if candidate is None:
                     if config.maximum_gap is not None and path.gap >= config.maximum_gap:
                         continue
@@ -345,7 +386,8 @@ def select_consistent_path(
                     continue
                 expanded.append(
                     _Path(
-                        cost=path.cost + _transition_cost(path, frame, candidate, fps, config),
+                        cost=path.cost
+                        + _transition_cost(path, frame, candidate, fps, config, unary, agreement),
                         parent=path,
                         choice=candidate,
                         previous_frame=path.last_frame,
@@ -484,6 +526,11 @@ def main() -> None:
         choices=("integrity", "availability"),
         default="integrity",
     )
+    parser.add_argument(
+        "--independent-detector-agreement",
+        action="store_true",
+        help="count correlated crops of WASB/TrackNet once for agreement and reentry (default off)",
+    )
     parser.add_argument("--interpolation-gap", type=int, default=None)
     parser.add_argument("--hotspot-bin", type=float, default=DecoderConfig().hotspot_bin)
     args = parser.parse_args()
@@ -498,6 +545,7 @@ def main() -> None:
         **{
             **config.__dict__,
             "hotspot_bin": args.hotspot_bin,
+            "independent_detector_agreement": args.independent_detector_agreement,
         }
     )
     streams = load_candidate_streams(

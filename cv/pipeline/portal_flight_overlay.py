@@ -488,16 +488,39 @@ def fill(portal: Path, inputs: MatchInputs, *, write: bool = True) -> dict[str, 
             if "__component_" in str(document.get("point") or ""):
                 continue  # a piece is shown through its attempt document's layer
             flights = document_flights(document)
+            split_flights = []
             for scene in document.get("component_scenes") or []:
                 child = group.get(scene.get("file"))
-                if child is not None:
-                    flights.extend(
-                        document_flights(
+                if child is None:
+                    continue
+                mapping = (scene.get("local_to_original") or {}).get("flights")
+                if scene.get("split_fallback") is True:
+                    # A split child refits one original flight alone; scenes exported before
+                    # split children carried a mapping name that flight from the entry.
+                    split_flights.extend(
+                        flight | {"split_fallback": True}
+                        for flight in document_flights(
                             child,
                             piece=scene.get("component_index"),
-                            mapping=(scene.get("local_to_original") or {}).get("flights"),
+                            mapping=mapping or [scene.get("split_original_flight_index")],
                         )
                     )
+                    continue
+                flights.extend(
+                    document_flights(child, piece=scene.get("component_index"), mapping=mapping)
+                )
+            if split_flights:
+                # The split child's accepted fit replaces its parent's rejected fit of that
+                # original flight, so one flight id names one fit.
+                replaced = {(flight["piece"], flight["flight_index"]) for flight in split_flights}
+                flights = [
+                    flight
+                    for flight in flights
+                    if (flight["piece"], flight["flight_index"]) not in replaced
+                ] + split_flights
+                flights.sort(
+                    key=lambda flight: (flight["piece"] is not None, flight["flight_index"])
+                )
             path = documents[name][0]
             window = attempt_window(document)
             # A parent attempt document binds no camera; its pieces bind the same attempt file.

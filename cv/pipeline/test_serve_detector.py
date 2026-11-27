@@ -334,3 +334,88 @@ def test_view_windows_steer_the_play_mask_and_view_features(tmp_path, monkeypatc
     np.testing.assert_array_equal(mask, times >= 50.0)
     assert [float(row["t_start"]) for row in captured["shots"]] == [0.0, 50.0]
     assert captured["view_probabilities"][1]["play"] == 0.9
+
+
+def _one_start_attempts(**kwargs):
+    times = grid_times(0.0, 120.0)
+    start_scores = np.zeros(len(times))
+    start_scores[np.argmin(np.abs(times - 10.0))] = 0.9
+    end_scores = np.zeros(len(times))
+    end_scores[np.argmin(np.abs(times - 13.0))] = 0.9  # the end head closes the rally early
+    defaults = dict(
+        start_threshold=0.7,
+        end_threshold=0.5,
+        shots=[{"t_start": 0.0, "t_end": 40.0}],
+        score_changes=np.array([12.0]),
+        play_mask=np.ones(len(times), dtype=bool),
+        onsets=np.array([10.4, 11.5, 12.6, 13.7, 14.8, 15.9, 30.0]),
+        last_impact_buffer=1.6,
+        gap_fill_seconds=0.0,
+    )
+    return assemble_attempts(times, start_scores, end_scores, **{**defaults, **kwargs})
+
+
+def test_segmentation_switches_default_to_the_score_ceiling():
+    (attempt,) = _one_start_attempts()
+    # A (late) scoreboard change mid-rally ends the window by default.
+    assert attempt["rally_t_end"] == pytest.approx(12.0, abs=0.01)
+
+
+def test_without_the_score_ceiling_the_end_head_decides():
+    (attempt,) = _one_start_attempts(score_ceiling=False)
+    assert attempt["rally_t_end"] == pytest.approx(13.0, abs=0.21)
+
+
+def test_end_chain_follows_the_rally_onsets_but_not_a_later_one():
+    (attempt,) = _one_start_attempts(score_ceiling=False, end_chain_gap=2.0)
+    # 13.0 -> chained 13.7, 14.8, 15.9 (+1.6); the onset at 30 s is beyond the gap.
+    assert attempt["rally_t_end"] == pytest.approx(17.5, abs=0.01)
+
+
+def test_end_chain_never_crosses_the_camera_shot():
+    (attempt,) = _one_start_attempts(
+        score_ceiling=False, end_chain_gap=2.0, shots=[{"t_start": 0.0, "t_end": 15.0}]
+    )
+    assert attempt["rally_t_end"] == pytest.approx(15.0, abs=0.01)
+
+
+def test_extend_along_onsets_never_shortens():
+    onsets = np.array([1.0, 2.0])
+    assert serve_detector.extend_along_onsets(5.0, onsets, 60.0, gap=2.0, buffer=1.6) == 5.0
+
+
+def test_runner_maps_segmentation_switches_to_flags():
+    from cv.pipeline.broadcast_runner import segmentation_switch_flags
+
+    assert segmentation_switch_flags({}) == []
+    assert segmentation_switch_flags(
+        {"TENNIS_SEG_SCORE_CEILING": "off", "TENNIS_SEG_END_CHAIN_GAP": "2.5"}
+    ) == ["--no-score-ceiling", "--end-onset-chain-gap", "2.5"]
+
+
+def test_score_seed_adds_the_unexplained_rally_shot_only():
+    attempts = [
+        {"rally_t_start": 10.0, "rally_t_end": 20.0, "start_score": 0.9, "end_score": 0.8},
+        {"rally_t_start": 80.0, "rally_t_end": 90.0, "start_score": 0.9, "end_score": 0.8},
+        {"rally_t_start": 120.0, "rally_t_end": 130.0, "start_score": 0.9, "end_score": 0.8},
+    ]
+    # (30, 45) is a wide rally shot with impacts; (50, 53) is too short; (100, 110) sits in a
+    # gap with only the earlier point's own scoreboard change.
+    shots = [(30.0, 45.0), (50.0, 53.0), (100.0, 110.0)]
+    onsets = np.array([31.0, 31.02, 32.1, 33.3, 51.0, 52.0, 101.0, 102.0, 103.0])
+    changes = np.array([25.0, 60.0, 95.0])
+    out = serve_detector.seed_score_gaps(attempts, shots, changes, onsets)
+    seeded = [row for row in out if row["start_score"] == 0.0]
+    assert [(row["rally_t_start"], row["rally_t_end"]) for row in seeded] == [(30.0, 45.0)]
+    assert [row["rally_t_start"] for row in out] == [10.0, 30.0, 80.0, 120.0]
+    # one impact (two hops of the same onset) is not a rally
+    assert (
+        serve_detector.seed_score_gaps(attempts, shots, changes, np.array([31.0, 31.02]))
+        == attempts
+    )
+
+
+def test_runner_maps_the_score_seed_switch():
+    from cv.pipeline.broadcast_runner import segmentation_switch_flags
+
+    assert segmentation_switch_flags({"TENNIS_SEG_SCORE_SEED": "on"}) == ["--score-seed"]

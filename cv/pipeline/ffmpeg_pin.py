@@ -15,6 +15,12 @@ The queue puts ``<bundle>/bin`` first on PATH for every step (the stages call ``
 
     python -m cv.pipeline.ffmpeg_pin verify [DIR]     # default: the local bundle
     python -m cv.pipeline.ffmpeg_pin identity         # the ffmpeg on PATH
+
+Replays and offline frame extraction must decode with the same pin: the system ffmpeg 6.1's
+JPEGs differ from production's by ~1 grey level, enough to flip weak court anchors (control
+Hawk-Eye grade flipped on 12 of 54 points; court-anchor-contest-20261031 §7).
+:func:`replay_binary` / :func:`pinned_command` resolve the pinned bundle and refuse an unpinned
+ffmpeg unless ``TENNIS_ALLOW_UNPINNED_FFMPEG=1``, which falls back to PATH with a warning.
 """
 
 from __future__ import annotations
@@ -26,6 +32,8 @@ import os
 import shlex
 import shutil
 import subprocess
+import warnings
+from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
 
@@ -83,6 +91,48 @@ def identity(ffmpeg: str = "ffmpeg") -> dict:
         record["binary_sha256"] = hashlib.sha256(real.read_bytes()).hexdigest()
         record["pinned"] = False
     return record
+
+
+#: Set to 1 to let a replay decode with whatever ffmpeg is on PATH (warns; pictures will not
+#: match production's).
+ALLOW_UNPINNED_ENV = "TENNIS_ALLOW_UNPINNED_FFMPEG"
+
+
+class UnpinnedFfmpeg(RuntimeError):
+    """A replay would decode frames with an ffmpeg other than production's pin."""
+
+
+def replay_binary(name: str = "ffmpeg", directory: Path | None = None) -> str:
+    """Absolute path of the pinned ``ffmpeg``/``ffprobe`` for replays and frame extraction.
+
+    Refuses (:class:`UnpinnedFfmpeg`) when the bundle is missing or fails :func:`verify`, unless
+    ``TENNIS_ALLOW_UNPINNED_FFMPEG=1``; then it warns and returns ``name`` (PATH lookup)."""
+    if name not in ("ffmpeg", "ffprobe"):
+        raise ValueError(f"not an ffmpeg tool: {name}")
+    directory = Path(directory or local_dir())
+    if _verified(str(directory)):
+        return str(directory / "bin" / name)
+    message = (
+        f"pinned ffmpeg bundle {directory} missing or not intact; replay frames would not match "
+        "production's (weak court anchors flip on encoder noise)"
+    )
+    if os.environ.get(ALLOW_UNPINNED_ENV) != "1":
+        raise UnpinnedFfmpeg(f"{message}. Set {ALLOW_UNPINNED_ENV}=1 to decode anyway.")
+    warnings.warn(f"{message}; using {shutil.which(name) or name} from PATH", stacklevel=2)
+    return name
+
+
+@cache
+def _verified(directory: str) -> bool:
+    return verify(Path(directory))
+
+
+def pinned_command(command: Sequence[str], directory: Path | None = None) -> list[str]:
+    """``command`` with a leading bare ``ffmpeg``/``ffprobe`` replaced by the pinned binary."""
+    command = list(command)
+    if command and command[0] in ("ffmpeg", "ffprobe"):
+        command[0] = replay_binary(command[0], directory)
+    return command
 
 
 def main() -> None:

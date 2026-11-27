@@ -25,6 +25,8 @@ from typing import Any, Iterable
 import cv2
 import numpy as np
 
+from cv.viz.net_overlay_geometry import singles_net_segments
+
 NATIVE_WIDTH = 1920
 NATIVE_HEIGHT = 1080
 TRAIL_FRAMES = 10
@@ -389,9 +391,11 @@ def draw_court(
     if P is None:
         return
     color = (80, 235, 80) if reliable else (90, 90, 255)
-    for first, second in COURT_LINES_M:
-        a = project(P, (*first, 0.0), camera_scale)
-        b = project(P, (*second, 0.0), camera_scale)
+    segments = [((*a, 0.0), (*b, 0.0)) for a, b in COURT_LINES_M]
+    segments.extend(singles_net_segments())
+    for first, second in segments:
+        a = project(P, first, camera_scale)
+        b = project(P, second, camera_scale)
         if a is not None and b is not None:
             cv2.line(image, a, b, color, 2, cv2.LINE_AA)
 

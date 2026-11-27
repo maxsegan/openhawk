@@ -47,6 +47,7 @@ ROW_FIELDS = {
     "notes",
     "observation_origin",
     "automatic_provenance",
+    "point_context",
 }
 
 
@@ -101,6 +102,45 @@ def validated_row(row: dict) -> tuple[dict[str, Path], dict]:
         raise ValueError("prepared packet must contain one observed attempt")
     s6_input_origin.validate_automatic(row, result, resolve)
     return result, packet
+
+
+def scoreboard_ending_arguments(row: dict, packet: dict, output: Path, policy: dict) -> list[str]:
+    """Optional whole-source context; components explicitly abstain from local parity.
+
+    The existing numerical search only ranks hypotheses it already fitted.
+    No event, terminal epoch or acceptance gate is supplied by this sidecar.
+    """
+    if shared_settings(policy).get("scoreboard_ending_context", "off") != "on":
+        return []
+    from cv.experiments.connected_shooting import ending_witnesses
+    from cv.pipeline import s6_component_scope, s6_contact_prefix_runtime
+
+    attempt = packet["attempts"][0]
+    reason = None
+    if s6_component_scope.active(attempt) or s6_contact_prefix_runtime.active(attempt):
+        reason = "partial_source_context_not_supported"
+    elif row.get("observation_origin") != "automatic":
+        raise ValueError("scoreboard ending context requires automatic source inputs")
+    elif not row.get("point_context"):
+        reason = "point_context_not_supplied"
+    if reason is not None:
+        save(output / "scoreboard_ending_context.json", {"available": False, "reason": reason})
+        return []
+    record = row["point_context"]
+    path = resolve(record)
+    if provenance.file_sha256(path) != record.get("sha256"):
+        raise ValueError("point context digest changed")
+    prior = json.loads(path.read_text())
+    expected_key = f"{prior.get('match_id')}__{prior.get('point_id')}"
+    if row["key"] != expected_key:
+        raise ValueError("point context belongs to another source attempt")
+    events = attempt.get("original_physical_events") or attempt.get("events") or []
+    bound = ending_witnesses.bind_full_source(prior, events)
+    bound["source_prior_record"] = record
+    bound["source_attempt_key"] = row["key"]
+    destination = output / "scoreboard_ending_context.json"
+    save(destination, bound)
+    return ["--point-context", str(destination)]
 
 
 def search_arguments(row: dict, inputs: dict[str, Path], output: Path, policy: dict) -> list[str]:
@@ -162,6 +202,7 @@ def search_arguments(row: dict, inputs: dict[str, Path], output: Path, policy: d
     from cv.pipeline import s6_contact_prefix_scope
 
     packet = json.loads(inputs["packet"].read_text())
+    args.extend(scoreboard_ending_arguments(row, packet, output, policy))
     if s6_contact_prefix_scope.unresolved_input(packet["attempts"][0]):
         # A retained original inventory is owned by the contact-component stage,
         # which builds one command per prepared component. There is no source
@@ -323,6 +364,8 @@ def search_arguments(row: dict, inputs: dict[str, Path], output: Path, policy: d
         args.extend(["--final-bounce-anchor", "on"])
     if shared_settings(policy).get("exit_partial_endings", "off") == "on":
         args.extend(["--exit-partial-endings", "on"])
+    if shared_settings(policy).get("terminal_latent_grounds", "off") == "on":
+        args.extend(["--terminal-latent-grounds", "on"])
     if "net_cord_response" in policy:
         args.extend(["--net-cord-response", shared_settings(policy)["net_cord_response"]])
     if "net_cord_tape_band_m" in policy:
@@ -436,6 +479,7 @@ def shared_settings(policy: dict) -> dict:
     result = {
         name: policy.get(name, default)
         for name, default in (
+            ("scoreboard_ending_context", "off"),
             ("contact_prefix_scope", "off"),
             ("contact_components", "off"),
             ("whole_point_seed_fallback", "off"),
@@ -473,6 +517,9 @@ def shared_settings(policy: dict) -> dict:
             ("optional_bounces", "off"),
             ("optional_conditional_grounds", "off"),
             ("terminal_context_ownership", "off"),
+            # Default on 2026-10-23 (event-s6-integration fresh panel: no production result
+            # changed; rescues whole attempts the v3 event stream lost). Rollback: "off".
+            ("optional_context_capacity_fallback", "on"),
             ("preparation", "off"),
             ("terminal_net_tail", "off"),
             ("observed_horizon_tail", "off"),
@@ -553,11 +600,13 @@ def shared_settings(policy: dict) -> dict:
             # Picture-exit / last-sample final flights are partial (like a camera cut).
             # Absent is popped below. Explicit ``off`` is the rollback.
             ("exit_partial_endings", "off"),
+            ("terminal_latent_grounds", "off"),
             # Net-stop close three frames past the net event. Absent is popped below.
             ("net_stop_tail", "off"),
         )
     }
     for name, choices in (
+        ("scoreboard_ending_context", ("off", "on")),
         ("contact_prefix_scope", ("off", "coverage", "terminal_identity", "unresolved_ending")),
         ("contact_components", ("off", "unresolved_ending")),
         ("whole_point_seed_fallback", ("off", "on")),
@@ -590,6 +639,7 @@ def shared_settings(policy: dict) -> dict:
         ("optional_bounces", ("off", "classifier", "classifier_v2", "classifier_interior")),
         ("optional_conditional_grounds", ("off", "on")),
         ("terminal_context_ownership", ("on", "off")),
+        ("optional_context_capacity_fallback", ("off", "on")),
         ("preparation", ("on", "off")),
         ("terminal_net_tail", ("on", "off")),
         ("observed_horizon_tail", ("on", "off")),
@@ -617,7 +667,7 @@ def shared_settings(policy: dict) -> dict:
         ("terminal_net_seed", ("on", "off")),
         ("observation_net_seed", ("on", "off", "candidate")),
         ("ground_settling", ("on", "off")),
-        ("passive_bounce_response", ("off", "coupled_slip")),
+        ("passive_bounce_response", ("off", "coupled_slip", "lateral_kick")),
         ("terminal_ground_sparse_wings", ("on", "off")),
         ("interior_sparse_wings", ("on", "off")),
         ("interior_short_blocks", ("on", "off")),
@@ -653,6 +703,7 @@ def shared_settings(policy: dict) -> dict:
         ("serve_toss_proposal", ("off", "on")),
         ("final_bounce_anchor", ("off", "on")),
         ("exit_partial_endings", ("off", "on")),
+        ("terminal_latent_grounds", ("off", "on")),
         ("net_stop_tail", ("off", "on")),
     ):
         if result[name] not in choices:
@@ -669,6 +720,8 @@ def shared_settings(policy: dict) -> dict:
     result["net_seed_speed_scale_mps"] = float(speed_scale)
     if "contact_components" not in policy:
         result.pop("contact_components")
+    if "scoreboard_ending_context" not in policy:
+        result.pop("scoreboard_ending_context")
     # Absent or "off": whole-point numerical seed death still kills the attempt.
     # "on" degrades to the component partition. Production default-on is declared
     # in PIPELINE_COMPONENT_POLICY, not here; shared_settings stays off-unless-
@@ -715,6 +768,8 @@ def shared_settings(policy: dict) -> dict:
         result.pop("final_bounce_anchor")
     if "exit_partial_endings" not in policy:
         result.pop("exit_partial_endings")
+    if "terminal_latent_grounds" not in policy:
+        result.pop("terminal_latent_grounds")
     if "net_stop_tail" not in policy:
         result.pop("net_stop_tail")
     if "ambiguous_interior_ground" not in policy:
@@ -1175,6 +1230,14 @@ PIPELINE_COMPONENT_POLICY = {
     # C C05; panel D a1_c01, a1_c1), AA +8, nothing lost, no new extra, every gain viewed.
     # Rollback: delete this line.
     "exit_partial_endings": "on",
+    # Terminal recovery, 2026-10-25 (cv/experiments/s6_terminal_recovery/REPORT.md). The point's
+    # final flight with a ball-track terminal may model grounds after its last supplied bounce,
+    # up to the second, as latent terminal grounds instead of failing bounce_count_timing; the
+    # fit-only bounce rules then keep it only when the detector or the ball track witnesses the
+    # ground. Sealed, scored once (PREREG.md): Hawk-Eye true final strikes 708 -> 722 and correct
+    # endings 428 -> 441 of 2,081 points with wrong endings 117 -> 118; scoreboard agreement
+    # +64 / disagreement -34 on 16,761 points. Rollback: delete this line.
+    "terminal_latent_grounds": "on",
     # Ceiling v2, 2026-09-29 (cv/experiments/ceiling_v2/FINAL_REPORT_ceiling_v2.md). The product
     # observation stage already refines the near baseline; a second pass here moved P on off-paint
     # cameras and the component source check refused the piece (Rome: ~50 flights per match never
@@ -1294,7 +1357,9 @@ def final_state_binding(result: dict) -> dict:
 
 def _frame_paths(labels: dict) -> dict[int, str]:
     return {
-        int(image["frame"]): image["source"]["path"]
+        int(image["frame"]): str(resolve(image["source"]))
+        if image["source"].get("path_base") is not None
+        else image["source"]["path"]
         for image in (labels.get("source_pack") or {}).get("images") or []
         if image.get("source", {}).get("path")
     }
@@ -1380,22 +1445,30 @@ def _paint_cameras(
     The key covers the camera document, mode, native frame paths and the module source,
     so a hit returns exactly what a fresh refit would compute.
     """
-    from cv.pipeline import court_paint_refinement
+    from cv.pipeline import court_far_line_proposal, court_paint_refinement
 
     frame_paths = _frame_paths(labels)
+    shift = court_paint_refinement.verify_shift()
+    far_line = court_far_line_proposal.mode()
+    far_line = None if far_line == "off" else far_line
     path = None
     if cache_dir is not None:
-        digest = hashlib.sha256(
-            json.dumps(
-                [
-                    Path(court_paint_refinement.__file__).read_text(),
-                    mode,
-                    sorted(frame_paths.items()),
-                    cameras,
-                ],
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        key = [
+            Path(court_paint_refinement.__file__).read_text(),
+            mode,
+            sorted(frame_paths.items()),
+            cameras,
+        ]
+        if shift:
+            key.append({"verify_shift_px": shift})
+        if far_line:
+            key.append(
+                {
+                    "far_line_proposal": far_line,
+                    "source": Path(court_far_line_proposal.__file__).read_text(),
+                }
+            )
+        digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
         path = cache_dir / f"{digest}.json"
         shared = _shared_paint_cache()
         if not path.is_file() and shared is not None and (shared / path.name).is_file():
@@ -1408,8 +1481,11 @@ def _paint_cameras(
             if not (cached["receipt"]["changed_frames"] or cached["receipt"]["abstained_frames"]):
                 return cameras, cached["receipt"] | {"cache": "hit"}
             return cached["cameras"], cached["receipt"] | {"cache": "hit"}
+    options = {"verify_shift_px": shift} if shift else {}
+    if far_line:
+        options["far_line_proposal"] = True if far_line == "on" else far_line
     refined, receipt = court_paint_refinement.refine_camera_document(
-        cameras, mode=mode, frame_paths=frame_paths
+        cameras, mode=mode, frame_paths=frame_paths, **options
     )
     if receipt.get("unread_frames"):
         raise FileNotFoundError(
@@ -1454,6 +1530,7 @@ def _run_attempt(row: dict, output: Path, policy: dict) -> dict:
     from cv.experiments.connected_shooting import labeled_context_census as census
     from cv.experiments.connected_shooting import labeled_context_witness_scope as scope
     from cv.experiments.connected_shooting import labeled_isolated_serve as isolated
+    from cv.experiments.connected_shooting import measured_dynamics
     from cv.pipeline import s6_preparation_policy as preparation
     from cv.pipeline import s6_shared_refinement as refinement
     from cv.pipeline import s6_terminal_context
@@ -1765,6 +1842,7 @@ def _run_attempt(row: dict, output: Path, policy: dict) -> dict:
         with _mode_cm, observation_net_seed.response_context(bundle.get("initial_search_fit", {})):
             context = bundle["context"]
             context_receipt = {"status": "source_context"}
+            optional_extension = False
             if settings["terminal_context_ownership"] == "on":
                 context, context_receipt = s6_terminal_context.prepare(
                     context,
@@ -1781,17 +1859,42 @@ def _run_attempt(row: dict, output: Path, policy: dict) -> dict:
                     context_receipt = receipt
                     if extended is not None:
                         context = extended
+                        optional_extension = True
                 except ValueError as error:
                     context_receipt = {"status": "source_context_fallback", "reason": str(error)}
             initial_parameters = bundle["parameters"].copy()
-            initial_verdict, initial_measurement = census.score(
-                context,
-                initial_parameters,
-                bundle["threshold"],
-                bundle["duration"],
-                bundle["ending"],
-                scorer=scope.LOCAL_SCORE,
-            )
+            try:
+                initial_verdict, initial_measurement = census.score(
+                    context,
+                    initial_parameters,
+                    bundle["threshold"],
+                    bundle["duration"],
+                    bundle["ending"],
+                    scorer=scope.LOCAL_SCORE,
+                )
+            except measured_dynamics.BounceCapacityError as error:
+                # Only the optional post-bounce extension may fall back: the unchanged
+                # 8-impact guard refused the requested aftermath, so score the supplied
+                # source context instead. A cap inside the source context still escapes.
+                if settings["optional_context_capacity_fallback"] != "on" or not optional_extension:
+                    raise
+                context_receipt = {
+                    "status": "source_context_capacity_fallback",
+                    "rejected_extension": context_receipt,
+                    "cap_frame": error.frame,
+                    "resolved_impacts": error.resolved_impacts,
+                    "reason": str(error),
+                }
+                context = bundle["context"]
+                initial_parameters = bundle["parameters"].copy()
+                initial_verdict, initial_measurement = census.score(
+                    context,
+                    initial_parameters,
+                    bundle["threshold"],
+                    bundle["duration"],
+                    bundle["ending"],
+                    scorer=scope.LOCAL_SCORE,
+                )
             parameters, response, ground_response = (
                 initial_parameters,
                 bundle.get("initial_search_fit", {}).get("net_response"),
@@ -1951,6 +2054,14 @@ def _run_attempt(row: dict, output: Path, policy: dict) -> dict:
             upstream_automatic_inference_eligible=True,
         )
     result["net_collision_policy"] = net_collision.active_policy()
+    from cv.pipeline import s6_rifle_spin
+
+    dense = (measurement or {}).get("dense_flights") or []
+    rifle = s6_rifle_spin.result_record(
+        parameters, len(dense), [flight.get("start_frame") for flight in dense]
+    )
+    if rifle is not None:
+        result["rifle_spin"] = rifle
     if passive_bounce.active() != "off":
         result["passive_bounce_response"] = passive_bounce.active()
     result["ball_observation_operator"] = bundle["observation_operator"]

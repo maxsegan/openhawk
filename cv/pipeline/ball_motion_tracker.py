@@ -151,6 +151,23 @@ class MotionConfig:
     # counter bound divergence there, and a restart on such a frame needs two agreeing
     # detectors. Only change 4b of crop_first_config; sigmas, priors and gates are unchanged.
     lock_gap_carry: bool = False
+    # Keep a strong ball chain when the coarse lock leaves it for a player (s4-association
+    # lane). Off by default: rows and proposals are then byte-identical. On, two cases change:
+    # (a) the lock jumps onto a player (its position inside a widened person box) so far that
+    # both innovation gates reject it; instead of the forced restart on the lock, the filter
+    # keeps a strong in-gate continuation if one exists; (b) the lock has no row; the filter's
+    # own in-gate choice is emitted when it is strong. "Strong" = at least
+    # minimum_restart_detectors detectors, rank 0, score >= continuity_min_score, and outside
+    # every widened person box. Needs the sided player boxes; a frame without boxes is unchanged
+    # for (a). The widening is ball_selector_locks' foot region margin.
+    guide_detour_continuity: bool = False
+    # Part (a) alone (s4-replacement lane): the lock-on-player replacement without (b)'s
+    # emission on frames the lock never reached. Off by default; guide_detour_continuity keeps
+    # its meaning (both parts) and implies this.
+    guide_detour_replacement: bool = False
+    continuity_min_score: float = 0.5
+    continuity_box_widen: float = 0.15
+    continuity_box_below: float = 0.06
 
 
 # Crop-first constants, set from the measured accuracy of the native-crop fine-tune rather
@@ -701,6 +718,28 @@ def _candidate_likelihood(
     return math.log(likelihood) + observation_prior(observation, config), details
 
 
+Box = tuple[float, float, float, float]
+
+
+def _on_player(observation: Observation, boxes: list[Box], config: MotionConfig) -> bool:
+    for x0, y0, x1, y1 in boxes:
+        widen = config.continuity_box_widen * (x1 - x0)
+        below = config.continuity_box_below * (y1 - y0)
+        if x0 - widen <= observation.x <= x1 + widen and y0 <= observation.y <= y1 + below:
+            return True
+    return False
+
+
+def _strong_continuation(observation: Observation, boxes: list[Box], config: MotionConfig) -> bool:
+    return (
+        not observation.is_guide
+        and observation.detector_count >= config.minimum_restart_detectors
+        and observation.rank == 0
+        and observation.score >= config.continuity_min_score
+        and not _on_player(observation, boxes, config)
+    )
+
+
 def _choose_restart(observations: list[Observation], config: MotionConfig) -> Observation | None:
     supported = [
         observation
@@ -863,8 +902,12 @@ def track_clip(
     fps: float,
     config: MotionConfig = MotionConfig(),
     admission: dict[int, tuple[Observation, ...]] | None = None,
+    player_boxes: dict[int, list[Box]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Associate one clip.
+
+    ``player_boxes`` (native person boxes by frame) is read only by the default-off
+    ``guide_detour_continuity`` rule.
 
     ``admission`` is the optional second-pass input of
     cv.pipeline.guide_sequence_association: on the listed frames the candidate pool is
@@ -903,6 +946,8 @@ def track_clip(
         observations = merged.get(frame, [])
         guide = next((observation for observation in observations if observation.is_guide), None)
         admitted = frame in admission
+        continuation = None
+        frame_boxes = (player_boxes or {}).get(frame, [])
         if admitted:
             # Inside a qualified window the sequence already chose, over the same measured
             # pool, under the same likelihood. The guide is not consulted on *any* path from
@@ -975,6 +1020,7 @@ def track_clip(
                 fps,
                 config,
             )
+            full_pool = observations
             if (
                 guide is not None
                 and frame > protect_reentry_until
@@ -1029,7 +1075,32 @@ def track_clip(
                     )
                     previous_h = current_h
                     continue
-            if guide_was_gated:
+            if (
+                (config.guide_detour_continuity or config.guide_detour_replacement)
+                and guide_was_gated
+                and guide is not None
+                and _on_player(guide, frame_boxes, config)
+            ):
+                # The lock jumped onto a player. Keep a strong in-gate continuation, if any,
+                # from the pool before the guide-radius filter.
+                continued = [
+                    (_candidate_likelihood(modes, observation, config), observation)
+                    for observation in full_pool
+                    if _strong_continuation(observation, frame_boxes, config)
+                ]
+                continued = [item for item in continued if math.isfinite(item[0][0])]
+                if continued:
+                    continuation = max(continued, key=lambda item: item[0][0])
+                    proposals.append(
+                        {
+                            "clip": clip,
+                            "frame": frame,
+                            "proposal": "guide_detour_continuity",
+                            "case": "lock_on_player",
+                            "native_samples_invented": False,
+                        }
+                    )
+            if guide_was_gated and continuation is None:
                 # Forced restart: both innovation gates rejected the guide. The filter
                 # state is rebuilt on the guide; whether that guide is still the same
                 # object is decided by ball_ownership, not asserted here.
@@ -1043,7 +1114,7 @@ def track_clip(
                 mahalanobis = 0.0
                 regime = "ballistic"
                 misses = 0
-            elif not ranked:
+            elif not ranked and continuation is None:
                 misses += 1
                 if misses > config.maximum_misses:
                     modes = None
@@ -1052,8 +1123,8 @@ def track_clip(
                 previous_h = current_h
                 continue
             else:
-                selected = max(ranked, key=lambda item: item[0][0])
-                if guide is not None:
+                selected = continuation or max(ranked, key=lambda item: item[0][0])
+                if guide is not None and continuation is None:
                     guide_item = next((item for item in ranked if item[1].is_guide), None)
                     if (
                         guide_item is not None
@@ -1083,6 +1154,9 @@ def track_clip(
             and not config.lock_gap_carry
             and frame > protect_reentry_until
             and not reacquisition_needs_guide
+            and not (
+                config.guide_detour_continuity and _strong_continuation(chosen, frame_boxes, config)
+            )
         ):
             # Without crop-first the composed track is defined only where the coarse lock has a
             # row, which is where its missing-estimate frames come from. Crop-first drops that
@@ -1167,6 +1241,14 @@ def run_tracker(
 
         pan = ball_ownership.pan_model(geometry)
     associate = track_clip
+    detour = config.guide_detour_continuity or config.guide_detour_replacement
+    if detour:
+        if config.guide_sequence_association:
+            raise ValueError(
+                "guide_detour_continuity is not composed with guide_sequence_association"
+            )
+        if player_boxes is None:
+            raise ValueError("guide_detour_continuity needs the sided player boxes")
     if config.guide_sequence_association:
         from cv.pipeline import guide_sequence_association
 
@@ -1186,7 +1268,12 @@ def run_tracker(
                 run_in_frames=config.torso_lock_run_in_frames,
                 keep_joined=config.torso_lock_keep_joined,
             )
-        clip_rows, clip_proposals = associate(clip, observations, geometry, fps, config)
+        if detour:
+            clip_rows, clip_proposals = track_clip(
+                clip, observations, geometry, fps, config, player_boxes=player_boxes.get(clip, {})
+            )
+        else:
+            clip_rows, clip_proposals = associate(clip, observations, geometry, fps, config)
         if config.primary_ball_ownership:
             annotated, summary = ball_ownership.assign_ownership(
                 clip_rows, geometry, clip, fps, config, pan
@@ -1292,6 +1379,23 @@ def main() -> None:
         action="store_true",
         help="carry the filter across frames the coarse lock never reached (default off)",
     )
+    parser.add_argument(
+        "--guide-detour-continuity",
+        action="store_true",
+        help="keep a strong in-gate ball chain when the coarse lock jumps onto a player or "
+        "has no row (default off; needs --continuity-boxes or --torso-lock-boxes)",
+    )
+    parser.add_argument(
+        "--continuity-boxes",
+        type=Path,
+        help="sided player boxes read by --guide-detour-continuity/--guide-detour-replacement",
+    )
+    parser.add_argument(
+        "--guide-detour-replacement",
+        action="store_true",
+        help="only the lock-on-player part of --guide-detour-continuity: no rows on frames "
+        "without a lock row (default off; needs --continuity-boxes or --torso-lock-boxes)",
+    )
     args = parser.parse_args()
     if len(args.candidates) != len(args.source):
         parser.error("--candidates and --source counts must match")
@@ -1308,10 +1412,17 @@ def main() -> None:
         torso_lock_run_in_frames=args.torso_lock_run_frames,
         torso_lock_keep_joined=args.torso_lock_keep_joined,
         lock_gap_carry=args.lock_gap_carry,
+        guide_detour_continuity=args.guide_detour_continuity,
+        guide_detour_replacement=args.guide_detour_replacement,
     )
     from cv.pipeline.torso_lock import load_torso_boxes
 
-    boxes = load_torso_boxes(args.torso_lock_boxes) if args.torso_lock_boxes else None
+    box_path = args.torso_lock_boxes or (
+        args.continuity_boxes
+        if args.guide_detour_continuity or args.guide_detour_replacement
+        else None
+    )
+    boxes = load_torso_boxes(box_path) if box_path else None
     report = run_tracker(
         args.candidates,
         args.source,

@@ -8,6 +8,7 @@ known tennis-court incidence pattern, and refits the homography from every match
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from contextlib import contextmanager
 import contextvars
 import hashlib
@@ -22,9 +23,11 @@ import numpy as np
 from scipy.optimize import least_squares, linear_sum_assignment
 
 from cv.pipeline import court
+from cv.pipeline import court_surface_region
 from cv.pipeline import resolution as res
 from cv.pipeline import court_gpu
 from cv.pipeline import switch_fallbacks
+from cv.pipeline import court_geometry_gate
 from cv.pipeline.court_geometry_gate import assess_court_homography
 
 HORIZONTAL_WORLD = (0.0, 5.485, 18.285, 23.77)
@@ -838,7 +841,7 @@ def _intersection(first: np.ndarray, second: np.ndarray) -> tuple[float, float] 
 
 def _project_court_points(homography: np.ndarray, points: np.ndarray) -> np.ndarray:
     return cv2.perspectiveTransform(
-        points.reshape(1, -1, 2).astype(np.float32), np.linalg.inv(homography)
+        points.reshape(1, -1, 2).astype(np.float32), court_geometry_gate.inverse(homography)
     )[0]
 
 
@@ -891,6 +894,13 @@ class BroadcastViewEnvelope:
     witness_minimum_margin: float = 0.0
     # ``wide_view_witness`` also needs the near baseline in the picture and on the paint.
     witness_requires_near_baseline: bool = False
+    # Extract court lines over the court-surface region (``court_surface_region``) instead of
+    # the fixed observation window while the envelope applies.
+    surface_region: bool = False
+    # When ``wide_view_witness`` rejects the far-baseline-refined anchor, the runner witnesses the
+    # unrefined solve once more and keeps it if that passes (the refinement can pull a few-pixel
+    # far baseline onto the net band and drag the near service line off the paint).
+    unrefined_witness_fallback: bool = False
 
 
 STANDARD_VIEW_ENVELOPE = BroadcastViewEnvelope()
@@ -902,7 +912,12 @@ def broadcast_view_envelope(envelope: BroadcastViewEnvelope):
     """Apply ``envelope`` instead of the standard one to every view check inside."""
     token = _view_envelope.set(envelope)
     try:
-        yield
+        with (
+            court_surface_region.observing_surface()
+            if envelope.surface_region
+            else contextlib.nullcontext()
+        ):
+            yield
     finally:
         _view_envelope.reset(token)
 
@@ -1309,6 +1324,72 @@ ALT_CAMERA_ENVELOPE = BroadcastViewEnvelope(
     # squashed onto the net mesh at topology 0.997. Every right court kept the near baseline
     # on paint (>= 0.88); with only near-half lines to pin the court, it must be seen.
     witness_requires_near_baseline=True,
+)
+
+
+# ``TENNIS_COURT_TIGHT_VIEW=on`` (court runner, default off) runs the point once more under
+# ``TIGHT_VIEW_ENVELOPE`` after every policy envelope has left it without an anchor. Seen
+# 2026-10-29 in the production court-abstention census (7,167 of 206,417 attempts without a
+# camera; uniform eye sample of 48: 26 a tight or low main camera with part of the court
+# outside the picture): the near baseline runs past a picture edge, the far half sits close
+# behind the net (baselines 0.26 of the height apart), the far-side sideline of a panned
+# camera is 15-20 degrees from the horizontal, and the fixed observation window erases the
+# side margins where those lines are. The envelope extracts lines over the court surface,
+# separates sidelines from cross-court lines at 12/14 degrees, pairs lines in image order,
+# lets the near baseline and net run past the picture, and keeps the strong topology bar;
+# every anchor passes ``wide_view_witness`` (rival readings, near lines on paint, near
+# baseline seen).
+TIGHT_VIEW_ENVELOPE = BroadcastViewEnvelope(
+    name="tight",
+    near_baseline_span_max=1.8,
+    minimum_baseline_separation=0.20,
+    minimum_topology_score=STRONG_TOPOLOGY_SCORE,
+    near_baseline_span_min=0.45,
+    net_span=(0.22, 1.05),
+    far_baseline_span=(0.12, 0.80),
+    maximum_line_tilt=0.10,
+    horizontal_extent=(-0.60, 1.60),
+    horizontal_max_angle=12.0,
+    longitudinal_min_angle=14.0,
+    ordered_line_pairs=True,
+    witness_requires_near_baseline=True,
+    surface_region=True,
+)
+
+
+#: Elevated outer-court camera behind a baseline (``TENNIS_COURT_OFFAXIS_PROPOSALS=on`` in the
+#: court runner, default off). Seen 2026-10-26 on outer courts (Halle 2019 grass,
+#: Monte Carlo 2021 clay; trial-720p lane): every frame abstained. The camera is high and far
+#: behind the near baseline, often panned off the centre line, so the whole court is a small
+#: trapezoid: baselines 0.29-0.34 of the frame height apart, net 0.27-0.33 and far baseline
+#: 0.17-0.21 of the width. The standard envelope needs 0.40 separation and the wide one 0.33 with
+#: topology 0.92, which faint far-court grass paint rarely reaches. This envelope keeps the
+#: standard proposal structure (one far and one near cross line, steep sidelines), adds courts
+#: proposed from the near half alone, and lowers the separation and span floors, while every anchor
+#: must pass ``wide_view_witness`` with the near baseline on paint and the alt-camera margin and
+#: surface bars, so a squashed or shifted court and stands/crowd courts stay out. Development
+#: thresholds from two matches.
+OUTER_COURT_ENVELOPE = BroadcastViewEnvelope(
+    name="outer_court",
+    near_baseline_span_max=0.95,
+    minimum_baseline_separation=0.24,
+    minimum_topology_score=0.85,
+    strong_topology_score=0.85,
+    near_baseline_span_min=0.45,
+    net_span=(0.18, 0.70),
+    far_baseline_span=(0.10, 0.60),
+    maximum_line_tilt=0.05,
+    horizontal_extent=(-0.10, 1.10),
+    # A panned outer-court camera puts one sideline at 26-35 degrees from the horizontal.
+    horizontal_max_angle=18.0,
+    longitudinal_min_angle=26.0,
+    near_baseline_min_y=0.45,
+    near_half_lines=True,
+    direct_alignment=True,
+    minimum_surface_score=0.65,
+    witness_minimum_margin=0.03,
+    witness_requires_near_baseline=True,
+    unrefined_witness_fallback=True,
 )
 
 
@@ -1848,6 +1929,28 @@ def _line_cost(
     return abs(observed.reference - reference) / (0.04 * scale) + angle_delta
 
 
+def _line_costs(
+    observed: list[LineHypothesis],
+    projected: list[np.ndarray],
+    family: str,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """``[[_line_cost(row, model, ...) for model in projected] for row in observed]``."""
+    scale = height if family == "horizontal" else width
+    models = [(_reference(model, family, width, height), _angle(model)) for model in projected]
+    return np.asarray(
+        [
+            [
+                abs(row.reference - reference) / (0.04 * scale)
+                + abs(row.angle_degrees - angle) / 12.0
+                for reference, angle in models
+            ]
+            for row in observed
+        ]
+    )
+
+
 def _projected_line(
     homography: np.ndarray, start: tuple[float, float], end: tuple[float, float]
 ) -> np.ndarray:
@@ -2233,18 +2336,24 @@ def refine_from_topology(
         projected_v = [
             _projected_line(current, (x, 0.0), (x, court.COURT_L)) for x in vertical_world
         ]
-        h_cost = np.asarray(
-            [
-                [_line_cost(row, model, "horizontal", width, height) for model in projected_h]
-                for row in horizontal
-            ]
-        )
-        v_cost = np.asarray(
-            [
-                [_line_cost(row, model, "vertical", width, height) for model in projected_v]
-                for row in vertical
-            ]
-        )
+        if court_geometry_gate.reuse_on():
+            # Each model line's reference and angle once, not once per observed line: the
+            # same values in the same _line_cost arithmetic (TENNIS_COURT_TOPOLOGY_REUSE).
+            h_cost = _line_costs(horizontal, projected_h, "horizontal", width, height)
+            v_cost = _line_costs(vertical, projected_v, "vertical", width, height)
+        else:
+            h_cost = np.asarray(
+                [
+                    [_line_cost(row, model, "horizontal", width, height) for model in projected_h]
+                    for row in horizontal
+                ]
+            )
+            v_cost = np.asarray(
+                [
+                    [_line_cost(row, model, "vertical", width, height) for model in projected_v]
+                    for row in vertical
+                ]
+            )
         h_rows, h_cols = linear_sum_assignment(h_cost)
         v_rows, v_cols = linear_sum_assignment(v_cost)
         h_matches = [

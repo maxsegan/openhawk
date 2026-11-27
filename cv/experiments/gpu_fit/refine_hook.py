@@ -11,6 +11,17 @@ Levenberg-Marquardt from the recorded seed plus bounded perturbations (``..._SEE
   stage; coarse (search-only) branches return the GPU point with a CPU-evaluated constraint check;
 * ``none``: no SLSQP anywhere (research only).
 
+``..._FINISH64_COARSE`` (efficiency-r3, default: ``..._FINISH64``): the float64 finish
+iterations of coarse (unpolished) branches only.
+
+``..._FTOL32`` (efficiency-r3, default off = the kernel's 1e-7): the float32 search's stop on
+small relative cost decreases; a looser value ends converged starts before the iteration cap.
+
+``..._X0_GUARD=on`` (default off, GPU/CPU fit parity lane): a polished GPU point also gets the
+CPU fit's own answer (the same SLSQP from refine's start) as a candidate, and the lower cost wins
+(feasible first), so the GPU fit never returns a worse point than the CPU fit from that start.
+``TENNIS_S6_FIT_FINISH=restart`` (``connected_shooting/fit_finish.py``) applies to every SLSQP here.
+
 ``..._RESCUE=on`` (default off): if a polished point fails the CPU constraint check, the unchanged
 SLSQP from refine's own start runs too and its answer is kept when feasible. On the parity
 fixtures it removes the 3.2% new-infeasible class by construction; on end-to-end attempts it ran
@@ -84,14 +95,19 @@ def solve_requests(requests: list[tuple]) -> list[dict]:
     from cv.experiments.gpu_fit import gpu_fit
 
     device = int(_setting("DEVICE", "0"))
+    stages = [request[2] if len(request) > 2 else None for request in requests]
+    requests = [request[:2] for request in requests]
     problems = np.array([problem for problem, _ in requests])
     index = np.concatenate(
         [np.full(len(seeds), k, np.int32) for k, (_, seeds) in enumerate(requests)]
     )
     starts = [seed for _, seeds in requests for seed in seeds]
-    results, search_ms, _ = gpu_fit.solve(
-        problems, index, starts, device=device, max_iter=int(_setting("ITERATIONS", "60"))
-    )
+    search = {"max_iter": int(_setting("ITERATIONS", "60"))}
+    if _setting("FTOL32", "") not in ("", "off"):
+        # efficiency-r3 (default off = the kernel's 1e-7): a start stops after ``small`` steps
+        # whose relative cost decrease is below this tolerance
+        search["ftol"] = float(_setting("FTOL32", ""))
+    results, search_ms, _ = gpu_fit.solve(problems, index, starts, device=device, **search)
     answers, best_rows = [], []
     for k in range(len(requests)):
         rows = results[index == k]
@@ -104,17 +120,24 @@ def solve_requests(requests: list[tuple]) -> list[dict]:
         answers.append({"q": rows["q"][best].copy(), "best_seed": best})
         best_rows.append(rows["q"][best].copy())
     finish = int(_setting("FINISH64", "6"))
+    # efficiency-r3 (default off = FINISH64 for every stage): coarse branches return the GPU
+    # point unpolished, so their float64 finish may be shorter than the refined stage's
+    coarse_finish = int(_setting("FINISH64_COARSE", str(finish)) or finish)
+    counts = [coarse_finish if stage == "coarse" else finish for stage in stages]
     finish_ms = 0.0
-    todo = [k for k, row in enumerate(best_rows) if row is not None]
-    if finish and todo:
-        finished, finish_ms, _ = gpu_fit.solve(
+    for count in sorted(set(counts), reverse=True):
+        todo = [k for k, row in enumerate(best_rows) if row is not None and counts[k] == count]
+        if not count or not todo:
+            continue
+        finished, launch_ms, _ = gpu_fit.solve(
             problems,
             np.asarray(todo, np.int32),
             [best_rows[k] for k in todo],
             device=device,
             max_iter=0,
-            max_iter64=finish,
+            max_iter64=count,
         )
+        finish_ms += launch_ms
         for k, row in zip(todo, finished, strict=True):
             if row["status"] != -1:
                 answers[k]["q"] = row["q"].copy()
@@ -309,6 +332,7 @@ def solver(call: dict):
     """A ``scipy.optimize.minimize`` stand-in bound to one refine call's named arguments."""
 
     def minimize(fun, x0, *, method, bounds, constraints, options):
+        from cv.experiments.connected_shooting import fit_finish
         from cv.experiments.gpu_fit import cooperative, gpu_fit
 
         if method != "SLSQP":
@@ -333,7 +357,7 @@ def solver(call: dict):
             seeds = gpu_fit.multistart(x0, lo, hi, count, np.random.default_rng(0))
             try:
                 answer = cooperative.request(
-                    (problem, seeds), lambda request: solve_requests([request])[0]
+                    (problem, seeds, _STAGE.get()), lambda request: solve_requests([request])[0]
                 )
             except (
                 RuntimeError,
@@ -352,6 +376,20 @@ def solver(call: dict):
                 if candidate_cost <= seed_cost:
                     start = candidate
                 row.update(seed_cost=seed_cost, gpu_cost=candidate_cost)
+                if _setting("COST_PARITY", "off") == "on":
+                    # research check (default off): the kernel's float64 cost against the
+                    # unchanged CPU objective at refine's start and at the GPU answer
+                    qs = np.array([x0, candidate])
+                    _, costs, ok = gpu_fit.evaluate(problem, qs, precision=64)
+                    row["cost_parity"] = [
+                        {
+                            "gpu": float(costs[i, 0]),
+                            "cpu": cpu_cost,
+                            "ok": bool(ok[i]),
+                            "rel": abs(float(costs[i, 0]) - cpu_cost) / max(abs(cpu_cost), 1e-9),
+                        }
+                        for i, cpu_cost in enumerate((seed_cost, candidate_cost))
+                    ]
         polish = (
             problem is None or policy == "all" or (policy == "refined" and _STAGE.get() != "coarse")
         )
@@ -368,14 +406,35 @@ def solver(call: dict):
                 grad_options, grad_constraints = _gpu_gradients(
                     problem, constraints, bounds, options, row
                 )
-                result = scipy_minimize(
-                    counted,
-                    start,
+                slsqp_arguments = dict(
                     method="SLSQP",
                     bounds=bounds,
                     constraints=grad_constraints,
                     options=grad_options,
                 )
+                result = fit_finish.finish(
+                    scipy_minimize,
+                    counted,
+                    scipy_minimize(counted, start, **slsqp_arguments),
+                    **slsqp_arguments,
+                )
+                if _setting("X0_GUARD", "off") == "on" and start is not x0:
+                    # Start guard: the CPU fit's own answer (SLSQP from refine's start, same
+                    # finish) is a candidate too; the lower cost wins, feasible first, so the GPU
+                    # fit never returns a worse point than the CPU fit would from this start.
+                    guard = fit_finish.finish(
+                        scipy_minimize,
+                        counted,
+                        scipy_minimize(counted, x0, **slsqp_arguments),
+                        **slsqp_arguments,
+                    )
+                    keep = (not _feasible(constraints, guard.x), float(guard.fun)) < (
+                        not _feasible(constraints, result.x),
+                        float(result.fun),
+                    )
+                    row["x0_guard"] = {"kept": bool(keep), "cost": float(guard.fun)}
+                    if keep:
+                        result = guard
             else:
                 result = _unpolished(counted, start, constraints, answer)
             rescue_on = _setting("RESCUE", "off") == "on"

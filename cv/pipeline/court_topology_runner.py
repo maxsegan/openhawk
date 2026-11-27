@@ -43,7 +43,9 @@ from cv.pipeline.court_topology import (
     SURFACE_WITNESS_POLICIES,
     ALT_CAMERA_ENVELOPE,
     ALT_CAMERA_POLICY,
+    OUTER_COURT_ENVELOPE,
     STANDARD_VIEW_ENVELOPE,
+    TIGHT_VIEW_ENVELOPE,
     WIDE_VIEW_ENVELOPE,
     WIDE_VIEW_POLICY,
     _view_envelope,
@@ -60,6 +62,7 @@ from cv.pipeline.court_topology import (
     topology_score,
     transfer_court_homography,
 )
+from cv.pipeline import camera_continuation, court_band_repair
 from cv.pipeline.court_topology_frame_track import interpolate_track_H
 
 ANCHOR_QUANTILES = (0.30, 0.70, 0.50, 0.25, 0.90)
@@ -86,12 +89,53 @@ WIDE_VIEW_REJECTED = "wide view anchor rejected by the uniqueness and near-line 
 #: Retry envelopes by name, and the ones each policy runs (in order) for a point every
 #: standard pass left without an anchor.
 RETRY_ENVELOPES = {
-    envelope.name: envelope for envelope in (WIDE_VIEW_ENVELOPE, ALT_CAMERA_ENVELOPE)
+    envelope.name: envelope
+    for envelope in (
+        WIDE_VIEW_ENVELOPE,
+        OUTER_COURT_ENVELOPE,
+        ALT_CAMERA_ENVELOPE,
+        TIGHT_VIEW_ENVELOPE,
+    )
 }
 POLICY_RETRY_ENVELOPES = {
     WIDE_VIEW_POLICY: (WIDE_VIEW_ENVELOPE,),
     ALT_CAMERA_POLICY: (WIDE_VIEW_ENVELOPE, ALT_CAMERA_ENVELOPE),
 }
+#: Outer-court retry (``TENNIS_COURT_OFFAXIS_PROPOSALS=on``, default off). For a policy that
+#: already retries in other envelopes, a point every one of them left without an anchor before
+#: the alternate camera is solved once more under ``OUTER_COURT_ENVELOPE`` (an elevated
+#: outer-court camera whose whole court is small in the picture; see its comment). Off, the
+#: retry envelopes are exactly ``POLICY_RETRY_ENVELOPES``.
+OFFAXIS_PROPOSALS = "TENNIS_COURT_OFFAXIS_PROPOSALS"
+#: ``TENNIS_COURT_TIGHT_VIEW=on`` (default off) appends ``TIGHT_VIEW_ENVELOPE`` to a policy's
+#: retry envelopes: a point every other envelope left without an anchor is solved once more
+#: for a tight or low main camera (``court_topology.TIGHT_VIEW_ENVELOPE``). Points that
+#: anchor today keep exactly the same anchor.
+TIGHT_VIEW_SWITCH = "TENNIS_COURT_TIGHT_VIEW"
+
+
+def offaxis_proposals_on() -> bool:
+    value = os.environ.get(OFFAXIS_PROPOSALS, "off")
+    if value not in ("off", "on"):
+        raise ValueError(f"{OFFAXIS_PROPOSALS} must be off or on, not {value!r}")
+    return value == "on"
+
+
+def tight_view_on() -> bool:
+    return os.environ.get(TIGHT_VIEW_SWITCH, "off") == "on"
+
+
+def retry_envelopes_for(surface_witness_policy: str) -> tuple:
+    """The retry envelopes ``surface_witness_policy`` runs, in order, under the switches."""
+    envelopes = POLICY_RETRY_ENVELOPES.get(surface_witness_policy, ())
+    if not envelopes:
+        return envelopes
+    if offaxis_proposals_on():
+        position = envelopes.index(WIDE_VIEW_ENVELOPE) + 1 if WIDE_VIEW_ENVELOPE in envelopes else 0
+        envelopes = (*envelopes[:position], OUTER_COURT_ENVELOPE, *envelopes[position:])
+    if tight_view_on():
+        envelopes = (*envelopes, TIGHT_VIEW_ENVELOPE)
+    return envelopes
 
 
 def envelope_context(name: str):
@@ -138,6 +182,65 @@ class AnchorSolution:
         )
 
 
+#: Line-identity contest (``TENNIS_COURT_IDENTITY_CONTEST=on``, default off). The solver keeps
+#: only the ``proposal_pool`` best line pairings by corner support before scoring whole courts,
+#: so a court whose corners are hidden (a score graphic over a near-baseline corner) can be
+#: dropped while a wrong reading of the same paint survives: Swiatek-Kenin RG 2020 pt0132 put
+#: the far baseline on the far service line (topology 0.863) although the true court scores
+#: 0.899 and appears with a 384 pool. On, every accepted anchor is solved once more with the
+#: expanded pool, and the expanded court replaces it only if it is a different line reading
+#: (median landmark move above ``IDENTITY_CONTEST_MINIMUM_MOVE_PX540``) with a higher topology
+#: score. A 0.01 margin was tried first: the only readings it kept were two Swiatek-Kenin
+#: anchors (margins 0.002 and 0.005) on which the original was the wrong court by eye.
+IDENTITY_CONTEST = "TENNIS_COURT_IDENTITY_CONTEST"
+IDENTITY_CONTEST_POOL = 384
+IDENTITY_CONTEST_MINIMUM_MOVE_PX540 = 6.0
+IDENTITY_CONTEST_MINIMUM_MARGIN = 0.0
+
+
+def identity_contest_on() -> bool:
+    value = os.environ.get(IDENTITY_CONTEST, "off")
+    if value not in ("off", "on"):
+        raise ValueError(f"{IDENTITY_CONTEST} must be off or on, not {value!r}")
+    return value == "on"
+
+
+def _landmark_move_px540(first: np.ndarray, second: np.ndarray, width: int) -> float:
+    from cv.pipeline.court_topology import LANDMARKS, _project_court_points
+
+    landmarks = np.asarray(LANDMARKS)
+    moved = _project_court_points(first, landmarks) - _project_court_points(second, landmarks)
+    return float(np.median(np.linalg.norm(moved, axis=1)) * 960.0 / width)
+
+
+def _identity_contest(image: np.ndarray, solution, surface_witness_policy: str):
+    """The expanded-pool court if it is a different, better-supported line reading."""
+    try:
+        expanded = solve_court_h_topology_native(
+            image,
+            surface_witness_policy=surface_witness_policy,
+            proposal_pool=IDENTITY_CONTEST_POOL,
+        )
+    except (ValueError, np.linalg.LinAlgError, cv2.error) as exc:
+        return solution, {"replaced": False, "reason": "expanded_solve_failed", "error": str(exc)}
+    move = _landmark_move_px540(expanded.homography, solution.homography, image.shape[1])
+    margin = float(expanded.topology_score) - float(solution.topology_score)
+    replaced = (
+        move > IDENTITY_CONTEST_MINIMUM_MOVE_PX540 and margin > IDENTITY_CONTEST_MINIMUM_MARGIN
+    )
+    evidence = {
+        "replaced": replaced,
+        "pool": IDENTITY_CONTEST_POOL,
+        "median_landmark_move_px540": round(move, 3),
+        "topology_margin": round(margin, 6),
+        "original_topology_score": float(solution.topology_score),
+        "expanded_topology_score": float(expanded.topology_score),
+        "expanded_source": expanded.source,
+        "expanded_homography": np.asarray(expanded.homography).tolist(),
+    }
+    return (expanded if replaced else solution), evidence
+
+
 def _solve_anchor_frame(
     index: int,
     frame_path: Path,
@@ -148,19 +251,39 @@ def _solve_anchor_frame(
     image = cv2.imread(str(frame_path))
     if image is None:
         return {"frame": frame_path.name, "error": "unreadable_frame"}
+    contest = None
     try:
         solution = solve_court_h_topology_native(
             image,
             surface_witness_policy=surface_witness_policy,
             **({"proposal_pool": proposal_pool} if proposal_pool != 48 else {}),
         )
+        if identity_contest_on() and proposal_pool < IDENTITY_CONTEST_POOL:
+            solution, contest = _identity_contest(image, solution, surface_witness_policy)
         far_refinement = refine_far_baseline(image, solution.homography)
     except (ValueError, np.linalg.LinAlgError, cv2.error) as exc:
         return {"frame": frame_path.name, "error": str(exc)}
     far_evidence = far_refinement.evidence
+    homography = far_refinement.homography
     wide_evidence = None
-    if _view_envelope.get().name != STANDARD_VIEW_ENVELOPE.name:
-        wide_evidence = wide_view_witness(image, far_refinement.homography)
+    envelope = _view_envelope.get()
+    if envelope.name != STANDARD_VIEW_ENVELOPE.name:
+        wide_evidence = wide_view_witness(image, homography)
+        if (
+            not wide_evidence["accepted"]
+            and envelope.unrefined_witness_fallback
+            and far_evidence["accepted"]
+        ):
+            unrefined = wide_view_witness(image, solution.homography)
+            if unrefined["accepted"]:
+                homography = solution.homography
+                far_evidence = {
+                    **far_evidence,
+                    "accepted": False,
+                    "reason": "unrefined_witness_fallback",
+                    "refined_wide_view_witness": wide_evidence,
+                }
+                wide_evidence = unrefined
         if not wide_evidence["accepted"]:
             return {
                 "frame": frame_path.name,
@@ -171,18 +294,18 @@ def _solve_anchor_frame(
     return AnchorSolution(
         index=index,
         frame=frame_path.name,
-        homography=far_refinement.homography,
+        homography=homography,
         source=(
             f"graded_far_refine:{solution.source}" if far_evidence["accepted"] else solution.source
         ),
         topology_score=float(solution.topology_score),
         surface_score=float(solution.surface_score),
         player_score=solution.player_score,
-        refinement_evidence=(
-            solution.refinement_evidence
-            if wide_evidence is None
-            else {**solution.refinement_evidence, "wide_view_witness": wide_evidence}
-        ),
+        refinement_evidence={
+            **solution.refinement_evidence,
+            **({} if wide_evidence is None else {"wide_view_witness": wide_evidence}),
+            **({} if contest is None else {"identity_contest": contest}),
+        },
         far_evidence=far_evidence,
         acceptance_route=solution.acceptance_route,
         illumination_surface_score=(
@@ -305,7 +428,7 @@ def select_anchor(
         raise ValueError(f"unknown anchor mode {mode!r}")
     if surface_witness_policy not in SURFACE_WITNESS_POLICIES:
         raise ValueError(f"unknown surface witness policy {surface_witness_policy!r}")
-    retry_envelopes = POLICY_RETRY_ENVELOPES.get(surface_witness_policy, ())
+    retry_envelopes = retry_envelopes_for(surface_witness_policy)
     if retry_envelopes:
         surface_witness_policy = SHADE_LINES_POLICY
     indices = dict.fromkeys(
@@ -487,6 +610,422 @@ def recover_anchor_from_match_prior(
         },
         far_evidence={"accepted": False, "reason": "match_prior_consensus"},
     )
+
+
+#: Match-consensus recovery (``TENNIS_COURT_MATCH_CONSENSUS=on``, default off). A point every
+#: other route left without an anchor is often the main camera under a sun/shadow split: the
+#: shade-line mask with an expanded pool proposes the right court, but its topology (about 0.85-
+#: 0.91 on Swiatek-Kenin RG 2020) sits under the 0.92 shade-line bar. Such a court is accepted
+#: only if at least ``MATCH_CONSENSUS_MINIMUM_AGREEING`` accepted standard anchors of the same
+#: match put the court landmarks within ``MATCH_CONSENSUS_MAXIMUM_MEDIAN_PX540`` of it: the main
+#: camera barely moves between points, while courts proposed on low end, side and close views
+#: agree with none (0 of 26 there; 17 main-camera points recovered, all right by eye).
+MATCH_CONSENSUS = "TENNIS_COURT_MATCH_CONSENSUS"
+MATCH_CONSENSUS_POOL = 384
+MATCH_CONSENSUS_MINIMUM_TOPOLOGY = 0.80
+MATCH_CONSENSUS_MINIMUM_AGREEING = 3
+MATCH_CONSENSUS_MAXIMUM_MEDIAN_PX540 = 8.0
+
+
+def match_consensus_on() -> bool:
+    value = os.environ.get(MATCH_CONSENSUS, "off")
+    if value not in ("off", "on"):
+        raise ValueError(f"{MATCH_CONSENSUS} must be off or on, not {value!r}")
+    return value == "on"
+
+
+def recover_anchor_from_match_consensus(
+    frames: list[Path],
+    point: int,
+    references: list[tuple[int, np.ndarray]],
+) -> AnchorSolution | None:
+    """A shade-line court on the anchor candidate frames that the match's own anchors repeat."""
+    from cv.pipeline import resolution as res
+    from cv.pipeline.court_topology import (
+        LANDMARKS,
+        SHADE_LINE_MINIMUM_COVERAGE,
+        STRONG_TOPOLOGY_MINIMUM_SURFACE_SCORE,
+        _project_court_points,
+        court_surface_illumination_consistency,
+        court_topology_hypotheses,
+        shade_line_coverage,
+        shade_line_mask,
+    )
+
+    if not frames or len(references) < MATCH_CONSENSUS_MINIMUM_AGREEING:
+        return None
+    landmarks = np.asarray(LANDMARKS)
+    indices = list(
+        dict.fromkeys(
+            round((len(frames) - 1) * quantile)
+            for quantile in (*ANCHOR_QUANTILES, *FALLBACK_ANCHOR_QUANTILES)
+        )
+    )
+    best = None
+    for index in indices:
+        image = cv2.imread(os.fspath(frames[index]))
+        if image is None:
+            continue
+        width = image.shape[1]
+        reference_marks = [
+            (reference_point, _project_court_points(np.asarray(h, float), landmarks))
+            for reference_point, h in references
+        ]
+        small = cv2.resize(image, (960, 540), interpolation=cv2.INTER_AREA)
+        mask = shade_line_mask(small)
+        try:
+            hypotheses = court_topology_hypotheses(
+                small,
+                mask=mask,
+                spatially_balanced=True,
+                limit=3,
+                proposal_pool=MATCH_CONSENSUS_POOL,
+            )
+        except (ValueError, np.linalg.LinAlgError, cv2.error):
+            continue
+        for hypothesis in hypotheses:
+            if hypothesis.score < MATCH_CONSENSUS_MINIMUM_TOPOLOGY:
+                continue
+            illumination = court_surface_illumination_consistency(small, hypothesis.homography)
+            coverage = shade_line_coverage(hypothesis.homography, mask)
+            if illumination < STRONG_TOPOLOGY_MINIMUM_SURFACE_SCORE:
+                continue
+            if coverage < SHADE_LINE_MINIMUM_COVERAGE:
+                continue
+            native = res.image_to_world_homography(
+                hypothesis.homography,
+                res.CANONICAL_SIZE,
+                res.FrameSize(image.shape[1], image.shape[0]),
+            )
+            marks = _project_court_points(native, landmarks)
+            distances = sorted(
+                (float(np.median(np.linalg.norm(marks - other, axis=1))) * 960.0 / width, ref)
+                for ref, other in reference_marks
+            )
+            agreeing = [d for d in distances if d[0] <= MATCH_CONSENSUS_MAXIMUM_MEDIAN_PX540]
+            if len(agreeing) < MATCH_CONSENSUS_MINIMUM_AGREEING:
+                continue
+            key = (len(agreeing), float(hypothesis.score))
+            if best is None or key > best[0]:
+                best = (key, index, native, hypothesis.score, illumination, coverage, agreeing)
+    if best is None:
+        return None
+    _, index, native, score, illumination, coverage, agreeing = best
+    image = cv2.imread(os.fspath(frames[index]))
+    return AnchorSolution(
+        index=index,
+        frame=frames[index].name,
+        homography=native,
+        source=f"match_consensus_shade_lines:pt{agreeing[0][1]:04d}",
+        topology_score=float(score),
+        surface_score=float(court_surface_consistency(image, native)),
+        player_score=None,
+        refinement_evidence={
+            "automatic_match_consensus": True,
+            "reference_point": int(agreeing[0][1]),
+            "agreeing_references": len(agreeing),
+            "nearest_reference_px540": round(agreeing[0][0], 3),
+            "shade_topology_score": float(score),
+            "illumination_surface_score": float(illumination),
+            "shade_line_coverage": float(coverage),
+            "pool": MATCH_CONSENSUS_POOL,
+        },
+        far_evidence={"accepted": False, "reason": "match_consensus"},
+        acceptance_route="match_consensus_shade_lines",
+        illumination_surface_score=float(illumination),
+    )
+
+
+def _image_support(image: np.ndarray, homography: np.ndarray) -> float:
+    witness = assess_court_image_support(image, homography, minimum_target_score=1.1)
+    return max((witness.get("target_support") or {"none": 0.0}).values())
+
+
+def contest_weak_anchor(
+    clip: Path,
+    row: dict,
+    references: list[tuple[int, np.ndarray, Path]],
+    *,
+    registration_mask: str,
+) -> AnchorSolution | None:
+    """A strong main-camera anchor of the same match, transferred onto a weak anchor's frame.
+
+    Step 2 of the band repair policy (``court_band_repair``, ``TENNIS_COURT_BAND_REPAIR=on``):
+    a point can keep a direct anchor that reads the paint one zone off (far baseline on the far
+    service line) with a weak topology score; every frame-track sample then fails target
+    support, the whole point becomes a held static fallback and the clip-level re-assignment
+    has no registered frame to score. A close-up or other shot registers to no main-camera
+    reference, so it keeps its anchor.
+    """
+    from cv.pipeline.court_topology import LANDMARKS, _project_court_points
+
+    policy = court_band_repair
+    frames = sorted(clip.glob("f_*.jpg"))
+    names = [frame.name for frame in frames]
+    if row.get("frame") not in names:
+        return None
+    index = names.index(row["frame"])
+    image = cv2.imread(os.fspath(frames[index]))
+    if image is None:
+        return None
+    point = int(row["point"])
+    landmarks = np.asarray(LANDMARKS)
+    accepted = []
+    for reference_point, homography, reference_path in sorted(
+        references, key=lambda item: abs(item[0] - point)
+    )[: policy.ANCHOR_CONTEST_MAXIMUM_REFERENCES]:
+        reference = cv2.imread(os.fspath(reference_path))
+        if reference is None or reference.shape != image.shape:
+            continue
+        try:
+            candidate, evidence = transfer_court_homography(
+                image,
+                reference,
+                homography,
+                minimum_target_score=MATCH_PRIOR_MINIMUM_TOPOLOGY_SCORE,
+                minimum_relaxed_target_score=MATCH_PRIOR_MINIMUM_TOPOLOGY_SCORE,
+                registration_mask=registration_mask,
+            )
+        except (ValueError, np.linalg.LinAlgError, cv2.error):
+            continue
+        accepted.append(
+            (
+                float(evidence["target_topology_score"]),
+                reference_point,
+                candidate,
+                evidence,
+                _project_court_points(candidate, landmarks),
+            )
+        )
+    if not accepted:
+        return None
+    width = image.shape[1]
+    paint = policy.paint_criterion()
+    best = None
+    for score, reference_point, candidate, evidence, marks in accepted:
+        agreeing = [
+            other_point
+            for _, other_point, _, _, other in accepted
+            if float(np.median(np.linalg.norm(marks - other, axis=1))) * 960.0 / width
+            <= policy.ANCHOR_CONTEST_MAXIMUM_MEDIAN_PX540
+        ]
+        if len(agreeing) < policy.ANCHOR_CONTEST_MINIMUM_AGREEING:
+            continue
+        cost = policy.paint_cost(image, candidate)[0] if paint else 0.0
+        # ``paint``: the agreeing transfer closest to the paint (support breaks ties).
+        rank = (-cost, score) if paint else (score,)
+        if best is None or rank > best[0]:
+            best = (rank, score, reference_point, candidate, evidence, agreeing, cost)
+    if best is None:
+        return None
+    _, score, reference_point, candidate, evidence, agreeing, cost = best
+    own = None
+    weak = row.get("_native_homography")
+    if weak is not None and np.isfinite(weak).all():
+        own = _image_support(image, weak)
+    paint_evidence = {}
+    if own is not None and score < own + policy.ANCHOR_CONTEST_MINIMUM_MARGIN:
+        if not paint:
+            return None
+        own_cost = policy.paint_cost(image, weak)[0]
+        paint_evidence = {
+            "contested_paint_cost_px": round(own_cost, 1),
+            "replacement_paint_cost_px": round(cost, 1),
+        }
+        if score < own or cost > own_cost - policy.PAINT_MINIMUM_GAIN_PX:
+            return None
+    return AnchorSolution(
+        index=index,
+        frame=frames[index].name,
+        homography=candidate,
+        source=f"match_anchor_contest:pt{reference_point:04d}",
+        topology_score=score,
+        surface_score=float(court_surface_consistency(image, candidate)),
+        player_score=None,
+        refinement_evidence={
+            "automatic_match_anchor_contest": True,
+            "reference_point": int(reference_point),
+            "agreeing_references": [int(p) for p in agreeing],
+            "contested_topology_score": row.get("topology_score"),
+            "contested_source": row.get("source"),
+            "contested_own_support": own,
+            "contested_band_repaired": policy.repaired(row),
+            **({"accepted_on": "paint", **paint_evidence} if paint_evidence else {}),
+            "registration": evidence,
+        },
+        far_evidence={"accepted": False, "reason": "match_anchor_contest"},
+        acceptance_route="match_anchor_contest",
+    )
+
+
+def contest_weak_anchors(
+    results: list[tuple[int, dict, np.ndarray, dict]],
+    clip_dir: Path,
+    *,
+    edge_convention: str,
+    registration_mask: str,
+    calibrate,
+) -> tuple[list[tuple[int, dict, np.ndarray, dict]], int]:
+    """Step 2 of the band repair policy over a match's first-pass results.
+
+    ``calibrate(clip, point, anchor, attempts, fallback_ancestry)`` re-calibrates a point from
+    its replacement anchor (so step 1 runs on the new track). A weak anchor is contested exactly
+    as committed in c4bec367: against its own anchor reading, even where step 1 re-assigned the
+    clip, and a replacement takes precedence over that re-assignment. On development the two
+    agree within 8 px540 on 447 of 450 clips both change; where they disagreed (7 clips, 3 L2
+    development + 4 Hawk-Eye matches) the main-camera reading was on the paint by eye and the
+    re-assignment was not. A clip step 1 re-assigned is never a reference: its anchor's own
+    reading was refused.
+    """
+    policy = court_band_repair
+    convention, _ = edge_convention_world_transform(edge_convention)
+
+    def standard_direct(row: dict, homography: np.ndarray) -> bool:
+        return (
+            row["status"] == "direct"
+            and np.isfinite(homography).all()
+            and row.get("view_envelope", STANDARD_VIEW_ENVELOPE.name) == STANDARD_VIEW_ENVELOPE.name
+        )
+
+    strong = [
+        (
+            point,
+            np.linalg.inv(convention) @ homography,
+            clip_dir / f"pt{point:04d}" / row["frame"],
+        )
+        for point, row, homography, _ in results
+        if standard_direct(row, homography)
+        and not policy.repaired(row)
+        and float(row.get("topology_score") or 0.0) >= policy.ANCHOR_CONTEST_STRONG
+    ]
+    contested = []
+    replaced = 0
+    for point, row, homography, track in results:
+        if (
+            not standard_direct(row, homography)
+            or float(row.get("topology_score") or 0.0) >= policy.contest_below()
+        ):
+            contested.append((point, row, homography, track))
+            continue
+        clip = clip_dir / f"pt{point:04d}"
+        own = np.linalg.inv(convention) @ homography
+        if policy.repaired(row):
+            # The anchor's own reading, before step 1's court re-assignment ``A @ H``.
+            own = np.linalg.inv(np.asarray(row["band_repair"]["remap"], dtype=float)) @ own
+        anchor = contest_weak_anchor(
+            clip,
+            {**row, "_native_homography": own},
+            [item for item in strong if item[0] != point],
+            registration_mask=registration_mask,
+        )
+        if anchor is None:
+            contested.append((point, row, homography, track))
+            continue
+        replaced += 1
+        contested.append(
+            calibrate(
+                clip,
+                point,
+                anchor,
+                [
+                    *row.get("anchor_failures", []),
+                    {
+                        "frame": row.get("frame"),
+                        "error": "match_anchor_contest_replaced",
+                        "topology_score": row.get("topology_score"),
+                        "source": row.get("source"),
+                    },
+                ],
+                [
+                    {
+                        "source": "automatic_match_anchor_contest",
+                        "reference_point": int(anchor.refinement_evidence["reference_point"]),
+                    }
+                ],
+            )
+        )
+    return contested, replaced
+
+
+def recover_anchor_from_registered_match_prior(
+    frames: list[Path],
+    point: int,
+    references: list[tuple[int, np.ndarray, Path]],
+    *,
+    edge_convention: str = ARTIFACT_EDGE_CONVENTION,
+    attempts: list[dict] | None = None,
+) -> AnchorSolution | None:
+    """Register automatic standard-view anchors, retaining the strong prior witnesses.
+
+    Reference homographies use native image pixels and nominal court coordinates, as
+    ``AnchorSolution`` does. Registration only proposes geometry: the unchanged match-prior
+    median/majority checks must accept it, followed by its own native net-camera check.
+    Only original direct anchors belong in ``references``; recoveries never seed others.
+    """
+    if not frames or not references:
+        return None
+    indices = dict.fromkeys(
+        round((len(frames) - 1) * quantile) for quantile in MATCH_PRIOR_QUANTILES
+    )
+    images = [cv2.imread(os.fspath(frames[index])) for index in indices]
+    images = [image for image in images if image is not None]
+    if len(images) < 3 or len({image.shape for image in images}) != 1:
+        return None
+    consensus = np.median(np.stack(images), axis=0).astype(np.uint8)
+    candidates = []
+    evidence_by_point = {}
+    for reference_point, homography, reference_path in sorted(
+        references, key=lambda row: abs(row[0] - point)
+    )[:MATCH_PRIOR_MAXIMUM_REFERENCES]:
+        reference = cv2.imread(os.fspath(reference_path))
+        if reference is None or reference.shape != consensus.shape:
+            continue
+        try:
+            candidate, evidence = transfer_court_homography(
+                consensus,
+                reference,
+                homography,
+                minimum_target_score=MATCH_PRIOR_MINIMUM_TOPOLOGY_SCORE,
+                minimum_relaxed_target_score=MATCH_PRIOR_MINIMUM_TOPOLOGY_SCORE,
+                registration_mask="court_observation",
+            )
+        except (ValueError, np.linalg.LinAlgError, cv2.error):
+            continue
+        candidates.append((reference_point, candidate))
+        evidence_by_point[reference_point] = {
+            "reference_frame": reference_path.name,
+            "registration": evidence,
+        }
+    while candidates:
+        anchor = recover_anchor_from_match_prior(frames, point, candidates)
+        if anchor is None:
+            return None
+        reference_point = int(anchor.refinement_evidence["reference_point"])
+        metric = qualify_metric_anchor(
+            anchor, frames[anchor.index], edge_convention=edge_convention
+        )
+        if metric["reliable"]:
+            return replace(
+                anchor,
+                source=f"registered_match_prior_consensus:pt{reference_point:04d}",
+                refinement_evidence={
+                    **anchor.refinement_evidence,
+                    "registered_match_prior": True,
+                    **evidence_by_point[reference_point],
+                },
+                metric_evidence=metric,
+            )
+        if attempts is not None:
+            attempts.append(
+                {
+                    "frame": anchor.frame,
+                    "reference_point": reference_point,
+                    "error": "registered_match_prior_metric_rejected",
+                    "metric": metric,
+                }
+            )
+        candidates = [row for row in candidates if row[0] != reference_point]
+    return None
 
 
 #: ``TENNIS_COURT_SUPPORT=gpu``: read frames in chunks and compute their painted-line masks and
@@ -830,6 +1369,15 @@ def qualify_interpolated_cameras(
     return {**counts, "retry_policy": "same_original_anchor_court_observation", "frames": rows}
 
 
+def _clip_fps(clip: Path, default: float = 50.0) -> float:
+    """Native fps from the frames' coordinate manifest next to the clip directory, if any."""
+    manifest = clip.parent.parent / f"{clip.parent.name}.coordinates.json"
+    try:
+        return float(json.loads(manifest.read_text())["fps"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return default
+
+
 def _calibrated_result(
     clip: Path, point: int, anchor: AnchorSolution, **options
 ) -> tuple[int, dict, np.ndarray, dict]:
@@ -887,6 +1435,26 @@ def _calibrated_result_in_view(
             registration_mask=registration_mask,
             interpolated_camera_policy=interpolated_camera_policy,
         )
+        if court_band_repair.enabled():
+            # Band repair step 1: a band-shifted anchor maps the whole clip a line band off;
+            # re-register the clip from the re-assigned anchor so the witness re-qualifies
+            # every frame against it.
+            repair = court_band_repair.decide_track(frames, per_frame, reliable, source)
+            row["band_repair"] = {k: v for k, v in repair.items() if k != "remap"}
+            if repair["decision"] == "repair":
+                anchor = replace(anchor, homography=np.asarray(repair["remap"]) @ anchor.homography)
+                row["band_repair"]["remap"] = repair["remap"]
+                per_frame, reliable, source, evidence = register_clip(
+                    frames,
+                    anchor,
+                    stride,
+                    registration_mask=registration_mask,
+                    interpolated_camera_policy=interpolated_camera_policy,
+                )
+        if camera_continuation.enabled():
+            row["camera_continuation"] = camera_continuation.continue_track(
+                frames, per_frame, reliable, source, fps=_clip_fps(clip)
+            )
         row["frame_scope"] = "frame_track"
         row["frame_track"] = evidence
         track = {
@@ -972,7 +1540,14 @@ WORKER_START_METHOD = "forkserver"
 def _court_switches() -> dict[str, str]:
     return {
         name: os.environ[name]
-        for name in (*court_gpu.CPU_SWITCHES, court_gpu.DEVICE)
+        for name in (
+            *court_gpu.CPU_SWITCHES,
+            court_gpu.DEVICE,
+            OFFAXIS_PROPOSALS,
+            court_band_repair.SWITCH,
+            camera_continuation.SWITCH,
+            TIGHT_VIEW_SWITCH,
+        )
         if name in os.environ
     }
 
@@ -989,6 +1564,7 @@ def calibrate_points(
     registration_mask: str = "off",
     interpolated_camera_policy: str = "off",
     surface_witness_policy: str = PIPELINE_SURFACE_WITNESS_POLICY,
+    registered_match_prior: bool = False,
 ) -> dict:
     """Calibrate every clip; with the court GPU package on, all on the GPU or all on the CPU.
 
@@ -1004,6 +1580,7 @@ def calibrate_points(
         registration_mask=registration_mask,
         interpolated_camera_policy=interpolated_camera_policy,
         surface_witness_policy=surface_witness_policy,
+        registered_match_prior=registered_match_prior,
     )
     if not court_gpu.on():
         return _calibrate_points(out_dir, frames_dir, jobs, court_path="cpu", **options)
@@ -1044,6 +1621,7 @@ def _calibrate_points(
     registration_mask: str,
     interpolated_camera_policy: str,
     surface_witness_policy: str,
+    registered_match_prior: bool,
     court_path: str,
     court_fallback: dict | None = None,
 ) -> dict:
@@ -1087,7 +1665,7 @@ def _calibrate_points(
         and np.isfinite(homography).all()
         and row.get("view_envelope", STANDARD_VIEW_ENVELOPE.name) == STANDARD_VIEW_ENVELOPE.name
     ]
-    retry_envelopes = POLICY_RETRY_ENVELOPES.get(surface_witness_policy, ())
+    retry_envelopes = retry_envelopes_for(surface_witness_policy)
     envelope_references = {
         envelope.name: [
             (point, homography)
@@ -1098,8 +1676,32 @@ def _calibrate_points(
         ]
         for envelope in retry_envelopes
     }
+    band_repair_on = court_band_repair.enabled()
+    anchor_contest_replaced = 0
+    if band_repair_on:
+        results, anchor_contest_replaced = contest_weak_anchors(
+            results,
+            out_dir / frames_dir,
+            edge_convention=edge_convention,
+            registration_mask=registration_mask,
+            calibrate=lambda clip, point, anchor, attempts, ancestry: _calibrated_result(
+                clip,
+                point,
+                anchor,
+                stride=stride,
+                frame_track=frame_track,
+                anchor_mode=anchor_mode,
+                edge_convention=edge_convention,
+                registration_mask=registration_mask,
+                interpolated_camera_policy=interpolated_camera_policy,
+                attempts=attempts,
+                fallback_ancestry=ancestry,
+            ),
+        )
     recovered_results = []
     match_prior_recovered = 0
+    registered_match_prior_recovered = 0
+    match_consensus_recovered = 0
     for point, row, homography, track in results:
         if row["status"] != "abstained":
             recovered_results.append((point, row, homography, track))
@@ -1141,6 +1743,29 @@ def _calibrate_points(
                         }
                     )
                     recovered = None
+        if recovered is None and registered_match_prior:
+            convention, _ = edge_convention_world_transform(edge_convention)
+            registered_references = [
+                (
+                    reference_point,
+                    np.linalg.inv(convention) @ reference_homography,
+                    out_dir / frames_dir / f"pt{reference_point:04d}" / reference_row["frame"],
+                )
+                for reference_point, reference_row, reference_homography, _ in results
+                if reference_row["status"] == "direct"
+                and np.isfinite(reference_homography).all()
+                and reference_row.get("view_envelope", "standard") == "standard"
+            ]
+            recovered = recover_anchor_from_registered_match_prior(
+                frames,
+                point,
+                registered_references,
+                edge_convention=edge_convention,
+                attempts=row.setdefault("attempts", []),
+            )
+        if recovered is None and match_consensus_on():
+            recovered = recover_anchor_from_match_consensus(frames, point, references)
+            match_consensus_recovered += recovered is not None
         if recovered is None:
             recovered_results.append((point, row, homography, track))
             continue
@@ -1175,13 +1800,24 @@ def _calibrate_points(
                 attempts=list(row.get("attempts", [])),
                 fallback_ancestry=[
                     {
-                        "source": "automatic_match_prior_consensus",
+                        "source": (
+                            "automatic_registered_match_prior_consensus"
+                            if recovered.refinement_evidence.get("registered_match_prior")
+                            else "automatic_match_consensus_shade_lines"
+                            if recovered.refinement_evidence.get("automatic_match_consensus")
+                            else "automatic_match_prior_consensus"
+                        ),
                         "reference_point": reference_point,
                     }
                 ],
             )
         )
-        match_prior_recovered += 1
+        match_prior_recovered += not recovered.refinement_evidence.get(
+            "automatic_match_consensus", False
+        )
+        registered_match_prior_recovered += bool(
+            recovered.refinement_evidence.get("registered_match_prior")
+        )
     results = sorted(recovered_results, key=lambda result: result[0])
     rows = [result[1] for result in results]
     homographies = {point: homography for point, _, homography, _ in results}
@@ -1225,6 +1861,30 @@ def _calibrate_points(
                 "direct": sum(row["status"] == "direct" for row in rows),
                 "abstained": sum(row["status"] == "abstained" for row in rows),
                 "match_prior_recovered": match_prior_recovered,
+                **(
+                    {"match_consensus_recovered": match_consensus_recovered}
+                    if match_consensus_on()
+                    else {}
+                ),
+                **(
+                    {
+                        "band_repair": {
+                            "schema": court_band_repair.SCHEMA,
+                            "clips_repaired": sum(court_band_repair.repaired(row) for row in rows),
+                            "anchor_contest_replaced": anchor_contest_replaced,
+                        }
+                    }
+                    if band_repair_on
+                    else {}
+                ),
+                **(
+                    {
+                        "registered_match_prior": True,
+                        "registered_match_prior_recovered": registered_match_prior_recovered,
+                    }
+                    if registered_match_prior
+                    else {}
+                ),
                 "frame_track": bool(tracks),
                 "registration_mask": registration_mask,
                 "interpolated_camera_policy": interpolated_camera_policy,
@@ -1270,6 +1930,11 @@ def _calibrate_points(
         "direct": len(direct),
         "abstained": len(rows) - len(direct),
         "match_prior_recovered": match_prior_recovered,
+        **(
+            {"registered_match_prior_recovered": registered_match_prior_recovered}
+            if registered_match_prior
+            else {}
+        ),
         "court_path": court_path,
         "npz": os.fspath(output),
         "frame_track_npz": os.fspath(frame_track_path) if frame_track_path else None,
@@ -1350,6 +2015,11 @@ def main() -> int:
     parser.add_argument("--registration-stride", type=int, default=DEFAULT_REGISTRATION_STRIDE)
     parser.add_argument("--anchor-mode", choices=ANCHOR_MODES, default=DEFAULT_ANCHOR_MODE)
     parser.add_argument(
+        "--registered-match-prior",
+        action="store_true",
+        help="retry still-abstained standard views from registered automatic match anchors; require repeated target lines and native metric qualification (default: off)",
+    )
+    parser.add_argument(
         "--edge-convention",
         choices=EDGE_CONVENTIONS,
         default=ARTIFACT_EDGE_CONVENTION,
@@ -1390,6 +2060,7 @@ def main() -> int:
         registration_mask=args.court_registration_mask,
         interpolated_camera_policy=args.interpolated_camera_policy,
         surface_witness_policy=args.court_surface_witness,
+        registered_match_prior=args.registered_match_prior,
     )
     print(json.dumps(report, indent=2))
     return 0

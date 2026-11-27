@@ -58,7 +58,11 @@ def band_flux(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray
 
 
 def full_match_flux(
-    video: str, duration: float | None, gaps: str = "fill", filled: list | None = None
+    video: str,
+    duration: float | None,
+    gaps: str = "fill",
+    filled: list | None = None,
+    grid: str = "absolute",
 ) -> np.ndarray:
     """Stream the match audio in chunks; concatenate hop-aligned flux frames.
 
@@ -69,7 +73,15 @@ def full_match_flux(
     the loop continues, otherwise the short chunk was the real end. Clean chunks never take
     the second decode, so their flux is unchanged. ``gaps="stop"`` is the old behaviour.
     Filled chunks are appended to ``filled`` as (start_s, decoded_s, filled_s).
+
+    ``grid="absolute"`` (default) keeps flux frame i at source time i * hop: each chunk also
+    reads one FFT window past its end, so its last hop is real, and keeps exactly its own span
+    of frames. ``grid="legacy"`` is the old loop, which lost one hop per complete chunk, so
+    frame times ran 10 ms early per 600 s chunk (110 ms by 6,600 s; advisory 2026-11-27).
     """
+    if grid not in ("absolute", "legacy"):
+        raise ValueError(f"grid must be absolute or legacy, not {grid!r}")
+    tail = FFT_SAMPLES / SAMPLE_RATE if grid == "absolute" else 0.0
     chunks: list[np.ndarray] = []
     start = 0.0
     while True:
@@ -78,11 +90,13 @@ def full_match_flux(
             break
         # one extra FFT window of lead-in so the first diff frame of the chunk is real
         lead = FFT_SAMPLES / SAMPLE_RATE if start > 0 else 0.0
-        samples = read_audio(video, start - lead, span + lead, SAMPLE_RATE)
-        got_s = len(samples) / SAMPLE_RATE - lead
+        samples = read_audio(video, start - lead, span + lead + tail, SAMPLE_RATE)
+        got_s = min(len(samples) / SAMPLE_RATE - lead, span)
         if gaps == "fill" and got_s < span - 1.0:
-            padded = read_audio(video, start - lead, span + lead, SAMPLE_RATE, GAP_FILL_FILTER)
-            padded_s = len(padded) / SAMPLE_RATE - lead
+            padded = read_audio(
+                video, start - lead, span + lead + tail, SAMPLE_RATE, GAP_FILL_FILTER
+            )
+            padded_s = min(len(padded) / SAMPLE_RATE - lead, span)
             if padded_s > got_s + 1.0:
                 if filled is not None:
                     filled.append((round(start, 3), round(got_s, 3), round(padded_s, 3)))
@@ -93,6 +107,8 @@ def full_match_flux(
         if start > 0:
             skip = int(round(lead * SAMPLE_RATE / HOP_SAMPLES))
             flux = flux[skip:]
+        if grid == "absolute":
+            flux = flux[: int(round(got_s * SAMPLE_RATE / HOP_SAMPLES))]
         chunks.append(flux)
         start += got_s
         if got_s < span - 1.0:  # ffmpeg returned short: end of stream
@@ -102,9 +118,25 @@ def full_match_flux(
     return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float32)
 
 
-def robust_z(flux: np.ndarray) -> np.ndarray:
-    median = float(np.median(flux))
-    mad = float(np.median(np.abs(flux - median)))
+# Digital silence (muted uploads, filled packet holes) has exactly zero flux. When it is a large
+# share of the match, whole-match median/MAD collapse (MAD 0 -> z ~1e8 on every audible frame),
+# so the statistics are taken over the non-silent frames instead. Quiet lulls are not exactly
+# zero, so they stay in the population and keep suppressing lull false peaks. Below the share
+# threshold the result is byte-identical to the global rule. Rollback: TENNIS_SERVE_AUDIO_SILENCE=global.
+SILENT_SHARE_MASK = 0.05
+
+
+def robust_z(flux: np.ndarray, silence: str | None = None) -> np.ndarray:
+    silence = silence or os.environ.get("TENNIS_SERVE_AUDIO_SILENCE", "mask")
+    if silence not in ("mask", "global"):
+        raise ValueError(f"TENNIS_SERVE_AUDIO_SILENCE must be mask or global, not {silence!r}")
+    population = flux
+    if silence == "mask" and len(flux):
+        audible = flux > 0
+        if (1.0 - audible.mean()) >= SILENT_SHARE_MASK and audible.any():
+            population = flux[audible]
+    median = float(np.median(population))
+    mad = float(np.median(np.abs(population - median)))
     return (flux - median) / max(1.4826 * mad, 1e-9)
 
 
@@ -123,6 +155,30 @@ def peaks(z: np.ndarray, z_min: float, min_sep_s: float) -> list[tuple[float, fl
         out.append((i * hop_s, float(z[i])))
     out.sort()
     return out
+
+
+def flux_cache_mismatch(cached, args) -> str | None:
+    """Why a cached flux cannot serve this run, or None when it can.
+
+    Caches written before a key existed take the behaviour of their time: no ``gaps`` key is
+    the old stop-at-first-short-chunk decode, no ``grid`` key the old chunk grid. Source name
+    and requested duration must match when recorded.
+    """
+    files = cached.files
+    gaps = str(cached["gaps"]) if "gaps" in files else "stop"
+    if gaps != args.gaps:
+        return f"gaps={gaps}"
+    grid = str(cached["grid"]) if "grid" in files else "legacy"
+    if grid != args.grid:
+        return f"grid={grid}"
+    if "video" in files and str(cached["video"]) != os.path.basename(args.video):
+        return f"video={cached['video']}"
+    if "duration" in files:
+        duration = float(cached["duration"])
+        wanted = -1.0 if args.duration is None else float(args.duration)
+        if duration != wanted:
+            return f"duration={duration}"
+    return None
 
 
 def main() -> int:
@@ -145,23 +201,45 @@ def main() -> int:
         help="audio packet holes: fill with silence and continue (default), or stop the "
         "scan at the first short chunk (rollback; env TENNIS_SERVE_AUDIO_GAPS)",
     )
+    ap.add_argument(
+        "--silence",
+        choices=("mask", "global"),
+        default=os.environ.get("TENNIS_SERVE_AUDIO_SILENCE", "mask"),
+        help="robust-z population: drop long digital silence (default) or the whole match "
+        "(rollback; env TENNIS_SERVE_AUDIO_SILENCE)",
+    )
+    ap.add_argument(
+        "--grid",
+        choices=("absolute", "legacy"),
+        default=os.environ.get("TENNIS_SERVE_AUDIO_GRID", "absolute"),
+        help="flux time grid: frame i at source time i * hop (default), or the old chunk loop "
+        "that ran 10 ms early per 600 s chunk (rollback; env TENNIS_SERVE_AUDIO_GRID)",
+    )
     args = ap.parse_args()
     stage = StageRun(args.out, "serve_audio_peaks_v1", config=args)
 
     cache_path = os.path.join(args.out, args.flux_cache)
     filled: list | None = None  # unknown when the cached flux is reused
-    if os.path.exists(cache_path):
-        flux = np.load(cache_path)["flux"]
+    cached = np.load(cache_path) if os.path.exists(cache_path) else None
+    if cached is not None:
+        stale = flux_cache_mismatch(cached, args)
+        if stale:
+            print(f"flux cache {cache_path} does not match this run ({stale}); rebuilding")
+            cached = None
+    if cached is not None:
+        flux = cached["flux"]
         print(f"reusing cached flux ({len(flux)} frames) from {cache_path}")
     else:
         filled = []
-        flux = full_match_flux(args.video, args.duration, args.gaps, filled)
+        flux = full_match_flux(args.video, args.duration, args.gaps, filled, args.grid)
         np.savez_compressed(
             cache_path,
             flux=flux,
             hop_s=HOP_SAMPLES / SAMPLE_RATE,
             video=os.path.basename(args.video),
             gaps=args.gaps,
+            grid=args.grid,
+            duration=-1.0 if args.duration is None else float(args.duration),
             filled_chunks=np.asarray(filled, dtype=np.float64).reshape(-1, 3),
         )
         for chunk_start, decoded_s, filled_s in filled:
@@ -176,7 +254,7 @@ def main() -> int:
     reached = len(flux) * HOP_SAMPLES / SAMPLE_RATE
     expected = args.duration or source_coverage.source_seconds(args.video)
     coverage = source_coverage.check("serve_audio", reached, expected)
-    z = robust_z(flux)
+    z = robust_z(flux, args.silence)
     found = peaks(z, args.z_min, args.min_sep)
     out_csv = os.path.join(args.out, args.output)
     with open(out_csv, "w", newline="") as f:

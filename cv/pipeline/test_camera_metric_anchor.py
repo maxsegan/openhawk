@@ -100,6 +100,36 @@ def test_direct_projection_preserves_existing_boundaries(
     assert evidence["reliable"] == accepted
 
 
+def test_focal_geometry_check_is_off_by_default_logs_then_refuses(monkeypatch):
+    P = np.arange(12).reshape(3, 4)
+    monkeypatch.setattr(camera_cal, "fixed_f_projection_from_ground", lambda *_a, **_k: P)
+    monkeypatch.setattr(camera_cal, "calibration_residuals", lambda *_a: (0.0, 1.0))
+    monkeypatch.setattr(
+        camera_cal,
+        "net_reprojection_check",
+        lambda *_a: {"ground_err_px": 0.0, "net_px": [60.0]},
+    )
+    # court -> image: the doubles net line spans 1097 px (0.01 m per px), so a camera at
+    # focal f sits f * 10.97 / 1097 = f / 100 metres from the net.
+    H = np.array([[100.0, 0.0, 400.0], [0.0, 10.0, 300.0], [0.0, 0.0, 1.0]])
+    monkeypatch.setenv(camera_cal.FOCAL_CHECK_ENV, "off")
+    result, evidence = camera_cal.direct_projection_from_net(H, ["obs"], 35000, w=1920, h=1080)
+    assert result is P and "focal_check" not in evidence  # historical behaviour
+    monkeypatch.delenv(camera_cal.FOCAL_CHECK_ENV, raising=False)  # default: log
+    result, evidence = camera_cal.direct_projection_from_net(H, ["obs"], 35000, w=1920, h=1080)
+    assert result is P  # log-only never changes the decision
+    assert evidence["focal_check"]["implied_distance_m"] == 350.0
+    assert not evidence["focal_check"]["plausible"]
+    monkeypatch.setenv(camera_cal.FOCAL_CHECK_ENV, "refuse")
+    result, evidence = camera_cal.direct_projection_from_net(H, ["obs"], 35000, w=1920, h=1080)
+    assert result is None and evidence["reason"] == "direct_focal_implausible"
+    result, evidence = camera_cal.direct_projection_from_net(H, ["obs"], 4000, w=1920, h=1080)
+    assert result is P and evidence["focal_check"]["implied_distance_m"] == 40.0
+    monkeypatch.setenv(camera_cal.FOCAL_CHECK_ENV, "sometimes")
+    with pytest.raises(ValueError):
+        camera_cal.direct_projection_from_net(H, ["obs"], 4000, w=1920, h=1080)
+
+
 def test_missing_net_cannot_be_replaced_by_intrinsic_projection(monkeypatch):
     monkeypatch.setattr(
         camera_cal,

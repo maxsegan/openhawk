@@ -92,6 +92,130 @@ Answer with JSON only."""
 
 # ---------------- native frame sampling ----------------------------------------------------
 
+# Resume of a partial frame directory (capture-holes lane 2026-10-27,
+# cv/experiments/capture_holes/REPORT.md). ``extract_native_frames`` used to keep any n_*.jpg
+# already on disk, so a run stopped during this stage and resumed kept the frames it had: on
+# Rinderknech-Marozsan (Paris 2025) 2,655 frames (1327.5 of 8400 s), and shot views, serve
+# attempts and everything after them saw only the first 22 minutes. A completed extraction now
+# writes a receipt (``EXTRACTED.json``: fps, span, frame count); ``verify`` (default) reuses
+# frames only when that receipt matches the request and the frames on disk, and otherwise treats
+# them as an interrupted extraction: deleted, recorded as a fallback, extracted again.
+# ``reuse`` keeps the old behaviour (rollback).
+RESUME_SWITCH = "TENNIS_NATIVE_FRAMES_RESUME"
+EXTRACTION_RECEIPT = "EXTRACTED.json"
+
+
+#: A native-frame extraction that ends short of its span (``source_coverage`` tolerance,
+#: max(30 s, 1 %)). Rinderknech-Marozsan (atpdev, 2026-10-27) published 1,327.5 of 8,400 s because
+#: a resumed run reused an interrupted extraction (fixed by ``TENNIS_NATIVE_FRAMES_RESUME=verify``
+#: above); this guard is the stage's last line against any short read, whatever its cause (a
+#: resume, an NVDEC or CPU decode that ends early with exit 0). NVDEC and the CPU write the same
+#: bytes (nvdec_video). Modes:
+#:
+#: - ``fail`` (default, capture-throughput reopen 2026-11-02): a short read on ANY decode path
+#:   (NVDEC or CPU) is extracted again once on the CPU; a retry that is still short deletes its
+#:   frames and receipt and raises ``NativeFramesShortError``, so the stage fails loudly instead of
+#:   publishing a truncated match (and a resume extracts again). Census of 1,208 published matches:
+#:   1,207 reach >= 99.99 % of the container duration, so a complete source never trips it.
+#: - ``cpu``: retry only an NVDEC read on the CPU and keep whatever the retry wrote (the guard's
+#:   first version, 2026-11-02; rollback of ``fail``).
+#: - ``off``: keep the first read, short or not (rollback).
+SHORT_RETRY_SWITCH = "TENNIS_NATIVE_FRAMES_SHORT_RETRY"
+SHORT_RETRY_MODES = ("fail", "cpu", "off")
+
+
+class NativeFramesShortError(source_coverage.CoverageError):
+    """A native-frame extraction stayed short of its span after a CPU retry."""
+
+
+def short_retry_mode() -> str:
+    value = os.environ.get(SHORT_RETRY_SWITCH, "fail").strip().lower()
+    if value not in SHORT_RETRY_MODES:
+        raise ValueError(
+            f"{SHORT_RETRY_SWITCH} must be one of {', '.join(SHORT_RETRY_MODES)}, not {value!r}"
+        )
+    return value
+
+
+def _clear_extraction(out_dir: Path, written: list[Path]) -> None:
+    for path in written:
+        path.unlink(missing_ok=True)
+    (out_dir / EXTRACTION_RECEIPT).unlink(missing_ok=True)
+
+
+def extract_with_short_retry(
+    video: Path,
+    out_dir: Path,
+    *,
+    fps: float,
+    expected_seconds: float,
+    start_seconds: float = 0.0,
+    duration_seconds: float | None = None,
+) -> list[Path]:
+    """``extract_native_frames``, re-extracted once on the CPU when a read ends short.
+
+    ``TENNIS_NATIVE_FRAMES_SHORT_RETRY``: ``fail`` (default) retries a short read from any decode
+    path and raises ``NativeFramesShortError`` when the retry is still short; ``cpu`` retries only
+    an NVDEC read and keeps the result; ``off`` keeps the first read."""
+    mode = short_retry_mode()
+    written = extract_native_frames(
+        video, out_dir, fps=fps, start_seconds=start_seconds, duration_seconds=duration_seconds
+    )
+    tolerance = source_coverage.tolerance(expected_seconds)
+    decoder = "NVDEC" if nvdec_video.requested_gpu() is not None else "CPU"
+    if (
+        expected_seconds - len(written) / fps <= tolerance
+        or mode == "off"
+        or (mode == "cpu" and decoder == "CPU")
+    ):
+        return written
+    from cv.pipeline import switch_fallbacks
+
+    switch_fallbacks.record(
+        SHORT_RETRY_SWITCH,
+        "short_nvdec_read_cpu_retry" if decoder == "NVDEC" else "short_cpu_read_cpu_retry",
+        f"{decoder} extraction reached {len(written) / fps:.1f} s of {expected_seconds:.1f} s; "
+        "extracting again on the CPU",
+        where="native_view_frames",
+    )
+    _clear_extraction(out_dir, written)
+    saved = os.environ.get(nvdec_video.SWITCH)
+    os.environ[nvdec_video.SWITCH] = "cpu"
+    try:
+        written = extract_native_frames(
+            video, out_dir, fps=fps, start_seconds=start_seconds, duration_seconds=duration_seconds
+        )
+    finally:
+        if saved is None:
+            os.environ.pop(nvdec_video.SWITCH, None)
+        else:
+            os.environ[nvdec_video.SWITCH] = saved
+    reached = len(written) / fps
+    if mode == "fail" and expected_seconds - reached > tolerance:
+        _clear_extraction(out_dir, written)
+        raise NativeFramesShortError(
+            f"native_view_frames reached {reached:.1f} s of {expected_seconds:.1f} s after a CPU "
+            f"retry ({expected_seconds - reached:.1f} s short, tolerance {tolerance:.1f} s); "
+            f"refusing to publish a truncated match ({SHORT_RETRY_SWITCH}=cpu keeps it)"
+        )
+    return written
+
+
+def resume_mode() -> str:
+    value = os.environ.get(RESUME_SWITCH, "verify").strip().lower()
+    if value not in ("reuse", "verify"):
+        raise ValueError(f"{RESUME_SWITCH} must be reuse or verify, not {value!r}")
+    return value
+
+
+def _extraction_request(fps: float, start_seconds: float, duration_seconds: float | None) -> dict:
+    return {
+        "schema": "native_frames_extraction_v1",
+        "fps": float(fps),
+        "start_seconds": float(start_seconds),
+        "duration_seconds": None if duration_seconds is None else float(duration_seconds),
+    }
+
 
 def extract_native_frames(
     video: Path,
@@ -102,11 +226,35 @@ def extract_native_frames(
     duration_seconds: float | None = None,
     quality: int = 4,
 ) -> list[Path]:
-    """Sample the span at --fps and write full 1920x1080 JPEGs (no downscale on disk)."""
+    """Sample the span at --fps and write full 1920x1080 JPEGs (no downscale on disk).
+
+    With ``TENNIS_NATIVE_FRAMES_RESUME=verify`` (default) frames already on disk are reused only
+    with a matching completion receipt; frames without one are an interrupted extraction."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = out_dir / EXTRACTION_RECEIPT
+    request = _extraction_request(fps, start_seconds, duration_seconds)
     existing = sorted(out_dir.glob("n_*.jpg"))
     if existing:
-        return existing
+        if resume_mode() == "reuse":
+            return existing
+        try:
+            receipt = json.loads(receipt_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            receipt = None
+        if receipt == {**request, "frames": len(existing)}:
+            return existing
+        from cv.pipeline import switch_fallbacks
+
+        switch_fallbacks.record(
+            RESUME_SWITCH,
+            "interrupted_extraction",
+            f"{len(existing)} frames on disk without a matching completion receipt "
+            f"({len(existing) / fps:.1f} s); extracting again",
+            where="native_view_frames",
+        )
+        for path in existing:
+            path.unlink()
+    receipt_path.unlink(missing_ok=True)
     command = ["ffmpeg", "-nostdin", "-v", "error"]
     if start_seconds:
         command += ["-ss", f"{start_seconds:.6f}"]
@@ -123,7 +271,9 @@ def extract_native_frames(
         str(out_dir / "n_%06d.jpg"),
     ]
     nvdec_video.run(command, check=True)
-    return sorted(out_dir.glob("n_*.jpg"))
+    written = sorted(out_dir.glob("n_*.jpg"))
+    receipt_path.write_text(json.dumps({**request, "frames": len(written)}, indent=1) + "\n")
+    return written
 
 
 def frame_times(count: int, *, fps: float, start_seconds: float) -> np.ndarray:
@@ -275,6 +425,109 @@ def view_windows(
         for index, piece in enumerate(shot_boundaries.shots_from_cuts(sliced, cuts)):
             rows.append({**piece, "shot_index": shot["shot_index"], "window_index": index})
     return rows
+
+
+MIXED_SHOT_SECONDS = 8.0  # point-capture lane: shots this long are checked for a view change
+MIXED_PIECE_SECONDS = 2.0
+MIXED_MIN_RUN_SECONDS = 4.0
+
+
+def mixed_shot_windows(
+    shots: list[dict],
+    signals,
+    embeddings: np.ndarray,
+    times: np.ndarray,
+    head,
+    *,
+    longer_than: float = MIXED_SHOT_SECONDS,
+    piece: float = MIXED_PIECE_SECONDS,
+    min_run: float = MIXED_MIN_RUN_SECONDS,
+) -> tuple[list[dict], np.ndarray, int]:
+    """Windows for shots whose view changes inside them, with their view probabilities.
+
+    A dissolve (cross-fade) is not detected as a cut, so a close-up that dissolves into the
+    wide court camera stays one shot, classed by its pooled frames as crowd or replay, and the
+    serve detector's play gate drops the serve inside it (point-capture lane, 2026-10-21: 11 of
+    339 dev truth serves).  Each shot longer than ``longer_than`` is scored in ~``piece``-second
+    pieces with the shot's own head; when it holds a play run and a non-play run, each at
+    least ``min_run`` seconds long, it is cut into windows at the view changes (classification
+    units, never camera cuts, as for long shots).  Other shots keep one window with their
+    unchanged probabilities.  Returns (windows, probabilities in VIEW_CLASSES order, splits).
+    """
+    shot_probabilities = np.asarray(
+        _ordered(
+            head,
+            head.probabilities(shot_features(shots, embeddings, shot_frame_indices(shots, times))),
+        ),
+        dtype=float,
+    )
+    play = VIEW_CLASSES.index("play")
+    windows, probabilities, splits = [], [], 0
+    for index, shot in enumerate(shots):
+        start, end = float(shot["t_start"]), float(shot["t_end"])
+        if end - start <= longer_than:
+            windows.append({**shot, "window_index": 0})
+            probabilities.append(shot_probabilities[index])
+            continue
+        pieces = view_windows([shot], signals, longer_than=0.0, window=piece, continuous_feed=0.0)
+        scored = np.asarray(
+            _ordered(head, head.probabilities(
+                shot_features(pieces, embeddings, shot_frame_indices(pieces, times), reference=shots)
+            )),
+            dtype=float,
+        )  # fmt: skip
+        is_play = scored[:, play] >= 0.5
+        runs, k = [], 0
+        while k < len(pieces):
+            j = k
+            while j + 1 < len(pieces) and is_play[j + 1] == is_play[k]:
+                j += 1
+            runs.append((k, j, bool(is_play[k])))
+            k = j + 1
+        long_runs = [
+            r for r in runs
+            if float(pieces[r[1]]["t_end"]) - float(pieces[r[0]]["t_start"]) >= min_run
+        ]  # fmt: skip
+        if not (any(r[2] for r in long_runs) and any(not r[2] for r in long_runs)):
+            windows.append({**shot, "window_index": 0})
+            probabilities.append(shot_probabilities[index])
+            continue
+        splits += 1
+        # merge short runs into their neighbour so every window is a sustained view
+        merged: list[list[int]] = []
+        for a, b, label in runs:
+            long = float(pieces[b]["t_end"]) - float(pieces[a]["t_start"]) >= min_run
+            if merged and (not long or merged[-1][2] == label):
+                merged[-1][1] = b
+            else:
+                merged.append([a, b, label])
+        edges = [int(round((float(pieces[a]["t_start"]) - float(signals.start_seconds)) * float(signals.fps)))
+                 for a, _, _ in merged[1:]]  # fmt: skip
+        parts = view_windows(
+            [shot], signals, longer_than=0.0, window=end - start, continuous_feed=0.0
+        )
+        if edges:
+            from cv.pipeline import shot_boundaries
+
+            fps, origin = float(signals.fps), float(signals.start_seconds)
+            left = int(round((start - origin) * fps))
+            right = min(len(signals.distance), int(round((end - origin) * fps)))
+            sliced = shot_boundaries.Signals(
+                fps=fps, start_seconds=origin + left / fps, distance=signals.distance[left:right],
+                motion=signals.motion[left:right], motion_top=signals.motion_top[left:right],
+                motion_bottom=signals.motion_bottom[left:right],
+            )  # fmt: skip
+            cuts = np.asarray([e - left for e in edges if left < e < right], dtype=np.int64)
+            parts = [
+                {**p, "shot_index": shot["shot_index"], "window_index": n}
+                for n, p in enumerate(shot_boundaries.shots_from_cuts(sliced, cuts))
+            ]
+        part_probabilities = _ordered(head, head.probabilities(
+            shot_features(parts, embeddings, shot_frame_indices(parts, times), reference=shots)
+        ))  # fmt: skip
+        windows += parts
+        probabilities += [np.asarray(row, dtype=float) for row in part_probabilities]
+    return windows, np.asarray(probabilities, dtype=float), splits
 
 
 def split_any(windows: list[dict]) -> bool:
@@ -503,20 +756,29 @@ def main() -> int:
         help=f"classify shots longer than {LONG_SHOT_SECONDS:.0f} s in ~{VIEW_WINDOW_SECONDS:.0f} s "
         f"windows and write {VIEW_WINDOWS_NAME} for the serve detector (default off)",
     )
+    parser.add_argument(
+        "--mixed-shot-windows",
+        action="store_true",
+        help=f"split shots whose view changes inside them (missed dissolves) into windows and "
+        f"write {VIEW_WINDOWS_NAME} for the serve detector (point-capture, default off)",
+    )
     args = parser.parse_args()
+    if args.mixed_shot_windows and args.long_shot_windows:
+        parser.error("--mixed-shot-windows and --long-shot-windows are not combined")
     if args.action == "frames":
         if args.video is None:
             parser.error("--video is required for frames")
-        written = extract_native_frames(
-            args.video,
-            args.out / "frames_native",
-            fps=args.frame_fps,
-            start_seconds=args.start,
-            duration_seconds=args.duration,
-        )
         expected = args.duration
         if expected is None:
             expected = source_coverage.source_seconds(args.video) - args.start
+        written = extract_with_short_retry(
+            args.video,
+            args.out / "frames_native",
+            fps=args.frame_fps,
+            expected_seconds=expected,
+            start_seconds=args.start,
+            duration_seconds=args.duration,
+        )
         coverage = source_coverage.check(
             "native_view_frames", len(written) / args.frame_fps, expected
         )
@@ -557,6 +819,29 @@ def main() -> int:
         return 0
     head = ViewHead.from_json(json.loads(args.model.read_text()))
     windows_path = args.out / VIEW_WINDOWS_NAME
+    if args.mixed_shot_windows:
+        from cv.pipeline import shot_boundaries
+
+        with np.load(args.out / "shot_signals_v1.npz") as stored:
+            signals = shot_boundaries.Signals(
+                fps=float(stored["fps"]),
+                start_seconds=float(stored["start_seconds"]),
+                distance=stored["distance"],
+                motion=stored["motion"],
+                motion_top=stored["motion_top"],
+                motion_bottom=stored["motion_bottom"],
+            )
+        features = shot_features(shots, embeddings, picks)
+        path = write_views(
+            args.out, shots, head.predict(features), _ordered(head, head.probabilities(features))
+        )
+        windows, probabilities, splits = mixed_shot_windows(shots, signals, embeddings, times, head)
+        windows_path.unlink(missing_ok=True)
+        if splits:  # an unsplit broadcast keeps exactly the off-switch serve features
+            views = [VIEW_CLASSES[int(np.argmax(row))] for row in probabilities]
+            write_views(args.out, windows, views, probabilities, name=VIEW_WINDOWS_NAME)
+        print(f"{len(shots)} shots ({splits} mixed shots split) -> {path}")
+        return 0
     if not args.long_shot_windows:
         windows_path.unlink(missing_ok=True)  # a stale file would steer the serve detector
         features = shot_features(shots, embeddings, picks)

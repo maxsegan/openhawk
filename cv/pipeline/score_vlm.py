@@ -30,8 +30,10 @@ import glob
 import json
 import os
 import re
+import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -280,7 +282,7 @@ def write_stage_manifest(out_dir: str, summary: dict, *, status: str) -> None:
 # ---------------- driver -------------------------------------------------------------------
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="dir containing the scoreboard crops")
     ap.add_argument(
@@ -324,7 +326,18 @@ def main() -> int:
         action="store_true",
         help="reuse vlm_reads.jsonl (re-parse + re-emit runs, no VLM queries)",
     )
-    args = ap.parse_args()
+    ap.add_argument(
+        "--relocate-video",
+        help="(default off) when the reader sees a board on fewer than "
+        "score_relocate.TRIGGER_PRESENT of the crops sent, re-cut the native crops from this "
+        "video with a reader-verified box and read them again (score_relocation.json)",
+    )
+    ap.add_argument(
+        "--relocate-match-id",
+        help="(with --relocate-video) count only boards naming this match's players, from the "
+        "match id, in the trigger and in the box check (score_relocate.own_board)",
+    )
+    args = ap.parse_args(argv)
     if not 0.0 <= args.max_read_failure_rate <= 1.0:
         ap.error("--max-read-failure-rate must be between 0 and 1")
 
@@ -383,6 +396,37 @@ def main() -> int:
             f"{summary['read_failure_rate']:.1%} exceeds {args.max_read_failure_rate:.1%} "
             f"({summary['reads_ok']}/{summary['reads_attempted']} reads succeeded)"
         )
+    if args.relocate_video and not args.from_raw and selected:
+        from cv.pipeline import score_relocate
+
+        plain = (n_json - n_absent) / len(selected)
+        present = plain
+        roster = score_relocate.roster_tokens(args.relocate_match_id)
+        if roster is not None:
+            raws = [json.loads(line)["raw"] for line in open(raw_path)]
+            # boards that are not another match's (score-reading round 2)
+            present = score_relocate.trigger_share(raws, len(selected), roster)
+        relocated = None
+        if (present < score_relocate.TRIGGER_PRESENT if roster is None
+                else score_relocate.needs_relocation(raws, len(selected), roster)):  # fmt: skip
+            print(f"board present on {present:.1%} of sent crops: relocating the scoreboard box")
+            native = "score_crops_native"
+            relocated = score_relocate.relocate_crops(
+                args.relocate_video, Path(args.out), native, present, args.fps, roster, plain,
+                require_gain=roster is not None and present >= score_relocate.TRIGGER_PRESENT,
+                current=score_relocate.current_box(Path(args.out)),
+            )  # fmt: skip
+        if relocated is not None and relocated.get("relocated", True):
+            rerun = [a for a in (argv if argv is not None else sys.argv[1:])]
+            for flag in ("--relocate-video", "--relocate-match-id"):
+                if flag in rerun:
+                    k = rerun.index(flag)
+                    rerun = rerun[:k] + rerun[k + 2 :]
+            if "--crop-dir" in rerun:
+                rerun[rerun.index("--crop-dir") + 1] = native
+            else:
+                rerun += ["--crop-dir", native]
+            return main(rerun)
     n_state = sum(1 for i in selected if reads[i] is not None)
     print(
         f"reads: json {n_json}/{len(selected)} ({n_json / len(selected):.1%}) | "

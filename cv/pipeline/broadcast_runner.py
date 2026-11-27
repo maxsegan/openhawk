@@ -41,7 +41,7 @@ from cv.pipeline.court_topology import (
     SURFACE_WITNESS_POLICIES,
     resolve_surface_witness_policy,
 )
-from cv.pipeline import evaluation_scope, gpu_lease
+from cv.pipeline import evaluation_scope, event_spotter_union, gpu_lease
 from cv.pipeline.paths import data_root, processed_root, tracker_root
 from cv.pipeline.point_ledger import POINT_CONTINUATION_MAX_GAP_SECONDS
 from cv.pipeline.provenance import (
@@ -75,6 +75,258 @@ UPSTREAM_STOP = "upstream"
 SHIPPED_SEGMENTATION_MODELS = "models/pipeline/s1_stage_v1"
 VIEW_HEAD_NAME = "view_head_v1.json"
 SERVE_HEAD_NAME = "serve_heads_v1.pkl"
+
+
+def segmentation_switch_flags(environ=None) -> list[str]:
+    """Serve-detector flags for the default-off segmentation switches (serve_detector)."""
+    from cv.pipeline.serve_detector import (
+        END_CHAIN_GAP_SWITCH,
+        SCORE_CEILING_SWITCH,
+        SCORE_SEED_SWITCH,
+    )
+
+    environ = os.environ if environ is None else environ
+    flags = []
+    if environ.get(SCORE_CEILING_SWITCH, "on") == "off":
+        flags.append("--no-score-ceiling")
+    gap = environ.get(END_CHAIN_GAP_SWITCH, "off")
+    if gap not in ("", "off", "0"):
+        flags += ["--end-onset-chain-gap", str(float(gap))]
+    if environ.get(SCORE_SEED_SWITCH, "off") == "on":
+        flags.append("--score-seed")
+    return flags
+
+
+POINT_CAPTURE_R2_MODELS = {
+    "second": "models/pipeline/point_capture_r2/serve_second_start_v1.pkl",
+    "silent": "models/pipeline/point_capture_r2/serve_silent_v1.pkl",
+}
+
+
+def point_capture_r2_model(name: str) -> Path:
+    """Round-2 serve heads (retrained on the point-capture timeline truth; not committed)."""
+    return data_root() / POINT_CAPTURE_R2_MODELS[name]
+
+
+POINT_CAPTURE_R3_MODELS = {
+    "context": "models/pipeline/point_capture_r3/serve_context_start_v1.pkl",
+    "silent": "models/pipeline/point_capture_r3/serve_context_silent_v1.pkl",
+    "timeline": "models/pipeline/point_capture_r3/serve_timeline_head_v1.pkl",
+}
+
+
+def point_capture_r3_model(name: str) -> Path:
+    """Round-3 heads (embedding context and timeline view heads; not committed)."""
+    return data_root() / POINT_CAPTURE_R3_MODELS[name]
+
+
+def point_capture_r2_inputs(environ=None) -> list[Path]:
+    """Model files the round-2 and round-3 serve switches read (declared stage inputs)."""
+    environ = os.environ if environ is None else environ
+    out = []
+    context = environ.get("TENNIS_PC_CONTEXT_START", "off") not in ("", "off", "0")
+    if environ.get("TENNIS_PC_SECOND_START", "off") not in ("", "off", "0") and not context:
+        out.append(point_capture_r2_model("second"))
+    if context:
+        out.append(point_capture_r3_model("context"))
+    silent = environ.get("TENNIS_PC_SILENT_FALLBACK", "off")
+    if silent in ("on", "r3"):
+        out.append(point_capture_r2_model("silent"))
+    if silent == "r3":
+        out.append(point_capture_r3_model("silent"))
+    if environ.get("TENNIS_PC_REPLAY_VETO", "off") not in ("", "off", "0"):
+        out.append(point_capture_r3_model("timeline"))
+    return out
+
+
+def point_capture_switch_flags(stage: str, environ=None) -> list[str]:
+    """Stage flags for the default-off point-capture switches (point-capture lane 2026-10-21).
+
+    ``TENNIS_PC_TOSS_LEADIN=<seconds>`` -> ``serve_detector predict --toss-lead-in``;
+    ``TENNIS_PC_CLIP_TAIL=<seconds>`` -> ``serve_detector predict --clip-tail`` (orphan-flags
+    lane 2026-10-29, ``cv.pipeline.clip_tail_extension``);
+    ``TENNIS_PC_QUIET_SPLIT=<seconds>`` -> ``serve_detector predict --quiet-split``;
+    ``TENNIS_PC_MASKED_START_RESCUE=on`` -> ``--masked-start-rescue``;
+    ``TENNIS_PC_ONSET_START=<threshold>`` -> ``--onset-start-threshold``;
+    ``TENNIS_PC_STALE_SCORE_BRIDGE=on`` -> ``point_ledger --stale-score-bridge``;
+    ``TENNIS_PC_SCORE_NAME_FILTER=on`` -> ``score_grammar --drop-foreign-boards``;
+    ``TENNIS_PC_MIXED_SHOT_WINDOWS=on`` -> ``view_classifier predict --mixed-shot-windows``;
+    ``TENNIS_PC_POINTS_ONLY_BOARDS=on`` -> ``score_grammar --points-only-boards`` (existing flag).
+
+    Round 2 (point-capture-r2 lane 2026-10-22, models in ``models/pipeline/point_capture_r2``):
+    ``TENNIS_PC_CUT_CARRY=on`` -> ``serve_detector predict --cut-carry``;
+    ``TENNIS_PC_SECOND_START=<threshold>`` -> ``--second-start-model ... --second-start-ungated``
+    with a gap-fill veto of ``TENNIS_PC_GAP_FILL_VETO`` (default 0.2);
+    ``TENNIS_PC_SILENT_FALLBACK=on`` -> ``--silent-start-model/--silent-end-model`` (used only when
+    the match audio holds no onset); ``TENNIS_PC_LONG_SHOT_VIEWS=on`` turns on the existing
+    continuous-feed view windows (``--long-shot-view-windows``).
+
+    Round 3 (point-capture-r3 lane 2026-10-24, models in ``models/pipeline/point_capture_r3``):
+    ``TENNIS_PC_CONTEXT_START=<threshold>`` -> the embedding context head as the (ungated) second
+    start head, replacing round 2's; ``TENNIS_PC_SILENT_FALLBACK=r3`` -> the context silent start
+    head (``TENNIS_PC_SILENT_THRESHOLD``, default 0.7) with round 2's silent end head;
+    ``TENNIS_PC_SECOND_LEAD_IN_SHOT=on`` -> ``--second-lead-in-shot``;
+    ``TENNIS_PC_CUT_BRIDGE=<seconds>`` -> ``--cut-bridge``; ``TENNIS_PC_TOSS_ANCHOR=<threshold>``
+    -> ``--toss-anchor``; ``TENNIS_PC_REPLAY_VETO=<probability>`` -> ``--timeline-model ...
+    --replay-veto``.  s1-capture-r2: ``TENNIS_PC_SCORE_GAP_RESCUE=<threshold>`` ->
+    ``--score-gap-rescue`` (``cv.pipeline.score_gap_rescue``).  Flags on the stage command line are recorded in the stage receipt."""
+    environ = os.environ if environ is None else environ
+    flags: list[str] = []
+    if stage == "serve_attempts":
+        lead = environ.get("TENNIS_PC_TOSS_LEADIN", "off")
+        if lead not in ("", "off", "0"):
+            flags += ["--toss-lead-in", str(float(lead))]
+        tail = environ.get("TENNIS_PC_CLIP_TAIL", "off")
+        if tail not in ("", "off", "0"):
+            flags += ["--clip-tail", str(float(tail))]
+        split = environ.get("TENNIS_PC_QUIET_SPLIT", "off")
+        if split not in ("", "off", "0"):
+            flags += ["--quiet-split", str(float(split))]
+        if environ.get("TENNIS_PC_MASKED_START_RESCUE", "off") == "on":
+            flags.append("--masked-start-rescue")
+        onset = environ.get("TENNIS_PC_ONSET_START", "off")
+        if onset not in ("", "off", "0"):
+            flags += ["--onset-start-threshold", str(float(onset))]
+        if environ.get("TENNIS_PC_CUT_CARRY", "off") == "on":
+            flags.append("--cut-carry")
+        second = environ.get("TENNIS_PC_SECOND_START", "off")
+        context = environ.get("TENNIS_PC_CONTEXT_START", "off")
+        if context not in ("", "off", "0"):  # round 3: the embedding context head replaces r2's
+            second = context
+        if second not in ("", "off", "0"):
+            model = (
+                point_capture_r3_model("context")
+                if context not in ("", "off", "0")
+                else point_capture_r2_model("second")
+            )
+            flags += ["--second-start-model", os.fspath(model)]
+            flags += ["--second-start-threshold", str(float(second)), "--second-start-ungated"]
+            veto = environ.get("TENNIS_PC_GAP_FILL_VETO", "0.2")
+            if veto not in ("", "off", "0"):
+                flags += ["--second-gap-fill-veto", str(float(veto))]
+        silent_mode = environ.get("TENNIS_PC_SILENT_FALLBACK", "off")
+        if silent_mode in ("on", "r3"):
+            silent = os.fspath(point_capture_r2_model("silent"))
+            start = os.fspath(point_capture_r3_model("silent")) if silent_mode == "r3" else silent
+            flags += ["--silent-start-model", start, "--silent-end-model", silent]
+            if silent_mode == "r3":
+                flags += ["--silent-start-threshold", environ.get("TENNIS_PC_SILENT_THRESHOLD", "0.7")]  # fmt: skip
+        if environ.get("TENNIS_PC_SECOND_LEAD_IN_SHOT", "off") == "on":
+            flags.append("--second-lead-in-shot")
+        bridge = environ.get("TENNIS_PC_CUT_BRIDGE", "off")
+        if bridge not in ("", "off", "0"):
+            flags += ["--cut-bridge", str(float(bridge))]
+        anchor = environ.get("TENNIS_PC_TOSS_ANCHOR", "off")
+        if anchor not in ("", "off", "0"):
+            flags += ["--toss-anchor", str(float(anchor))]
+        replay = environ.get("TENNIS_PC_REPLAY_VETO", "off")
+        if replay not in ("", "off", "0"):
+            flags += ["--timeline-model", os.fspath(point_capture_r3_model("timeline"))]
+            flags += ["--replay-veto", str(float(replay))]
+        rescue = environ.get("TENNIS_PC_SCORE_GAP_RESCUE", "off")
+        if rescue not in ("", "off", "0"):  # s1-capture-r2 (cv/pipeline/score_gap_rescue.py)
+            flags += ["--score-gap-rescue", str(float(rescue))]
+    elif stage == "point_ledger":
+        if environ.get("TENNIS_PC_STALE_SCORE_BRIDGE", "off") == "on":
+            flags.append("--stale-score-bridge")
+    elif stage == "shot_views":
+        if environ.get("TENNIS_PC_MIXED_SHOT_WINDOWS", "off") == "on":
+            flags.append("--mixed-shot-windows")
+    elif stage == "score_state":
+        if environ.get("TENNIS_PC_SCORE_NAME_FILTER", "off") == "on":
+            flags.append("--drop-foreign-boards")
+        if environ.get("TENNIS_PC_POINTS_ONLY_BOARDS", "off") == "on":
+            # keep reads whose games number came back in the points box (games-only boards
+            # at 0-0): dropping them let the decoder move the next point's score before the
+            # serve (point-capture dev truth: score link 85.5% -> 93.5%)
+            flags.append("--points-only-boards")
+    return flags
+
+
+def serve_audio_switch_flags(environ=None) -> list[str]:
+    """Pass non-default serve-audio rollbacks on the command line, so the stage fingerprint
+    (which hashes the command, not the environment) changes with them under --resume.
+    Defaults add nothing, so existing receipts stay reusable."""
+    environ = os.environ if environ is None else environ
+    flags = []
+    silence = environ.get("TENNIS_SERVE_AUDIO_SILENCE", "mask")
+    if silence not in ("", "mask"):
+        flags += ["--silence", silence]
+    gaps = environ.get("TENNIS_SERVE_AUDIO_GAPS", "fill")
+    if gaps not in ("", "fill"):
+        flags += ["--gaps", gaps]
+    grid = environ.get("TENNIS_SERVE_AUDIO_GRID", "absolute")
+    if grid not in ("", "absolute"):
+        flags += ["--grid", grid]
+    return flags
+
+
+def score_reading_switch_flags(stage: str, video=None, environ=None, match_id=None) -> list[str]:
+    """Stage flags for the score-reading switches (score-reading lane 2026-10-23; default off
+    except ``TENNIS_SCORE_RELOCATE``, default ``own`` since score-abstention-20261103).
+
+    ``TENNIS_SCORE_RELOCATE=on`` -> ``score_vlm --relocate-video VIDEO``: re-localise the board
+    with the reader when it saw one on <10% of the crops sent (``cv.pipeline.score_relocate``);
+    ``TENNIS_SCORE_RELOCATE=own`` also passes ``--relocate-match-id``: only boards naming the
+    match's players count (post-hoc fix of the sealed miss: a top ticker of other matches);
+    ``TENNIS_SCORE_HEARTBEAT=<seconds>`` -> ``score_vlm --heartbeat`` (frozen value 4: the gate's
+    mask excludes the changing points box, so reads came from the 20 s heartbeat and the ledger
+    attached the previous point's score);
+    ``TENNIS_SCORE_ATTACH_LOOKAHEAD=<seconds>`` -> ``point_ledger --score-attach-lookahead``
+    (frozen with 4 s reads: capture lead-in + 3, i.e. 3 without ``TENNIS_PC_TOSS_LEADIN`` and
+    5 with the round-2 lead-in of 2).  Dev score link 96.4% -> 99.7% (production capture).
+
+    Round 2 (score-reading-r2 lane 2026-10-24): ``TENNIS_SCORE_OWN_BOARDS=on`` ->
+    ``score_grammar --drop-foreign-boards --match-id ID``: the board's players are the match
+    id's roster, not the most common pair, so a ticker of other matches is blanked even when
+    it is read more often than the match's own board (falls back to the dominant pair when
+    no read names both players); ``TENNIS_SCORE_SETS_WON=on`` -> ``score_grammar
+    --sets-won-column``: a row may print one sets-won column instead of the completed sets'
+    games (AO 2016, Wimbledon 2017-2024 designs: ``DJO 2 3 40``).
+
+    Round 3 (score-reading-r3 lane 2026-10-25): ``TENNIS_SCORE_JUMP=<cost>`` -> ``score_grammar
+    --jump-penalty``: the decode may jump to a state a read shows, so a seed taken from another
+    match's board or a skipped stretch is recovered; ``TENNIS_SCORE_KNOWN_RESULT=on`` ->
+    ``score_grammar --known-result-metadata METADATA --match-id ID``: set lines contradicting the
+    metadata table's final score pay a one-time penalty; ``TENNIS_SCORE_GAP_FILL=on`` -> ``point_ledger
+    --score-gap-fill``: abstained attempts take the state the reads on both sides of the board
+    gap and the number of attempts inside it determine."""
+    environ = os.environ if environ is None else environ
+    flags: list[str] = []
+    if stage == "score_reading":
+        # default own since score-abstention-20261103 (whole-match zero score link 22/995
+        # -> see cv/experiments/score_abstention/REPORT.md); rollback TENNIS_SCORE_RELOCATE=off
+        relocate = environ.get("TENNIS_SCORE_RELOCATE", "own")
+        if relocate in ("on", "own") and video is not None:
+            flags += ["--relocate-video", os.fspath(video)]
+            if relocate == "own" and match_id:
+                flags += ["--relocate-match-id", str(match_id)]
+        heartbeat = environ.get("TENNIS_SCORE_HEARTBEAT", "off")
+        if heartbeat not in ("", "off", "0"):
+            flags += ["--heartbeat", str(float(heartbeat))]
+    elif stage == "score_state":
+        if environ.get("TENNIS_SCORE_OWN_BOARDS", "off") == "on" and match_id:
+            flags += ["--drop-foreign-boards", "--match-id", str(match_id)]
+        if environ.get("TENNIS_SCORE_SETS_WON", "off") == "on":
+            flags.append("--sets-won-column")
+        jump = environ.get("TENNIS_SCORE_JUMP", "off")
+        if jump not in ("", "off"):
+            flags += ["--jump-penalty", str(float(jump))]
+        if environ.get("TENNIS_SCORE_KNOWN_RESULT", "off") == "on" and match_id:
+            from cv.pipeline.player_names import METADATA
+            from scripts.shared_data import repository_root, resolve_shared_root
+
+            metadata = resolve_shared_root(repository_root(), None) / METADATA
+            flags += ["--known-result-metadata", os.fspath(metadata)]
+            if "--match-id" not in flags:
+                flags += ["--match-id", str(match_id)]
+    elif stage == "point_ledger":
+        lookahead = environ.get("TENNIS_SCORE_ATTACH_LOOKAHEAD", "off")
+        if lookahead not in ("", "off"):
+            flags += ["--score-attach-lookahead", str(float(lookahead))]
+        if environ.get("TENNIS_SCORE_GAP_FILL", "off") == "on":
+            flags.append("--score-gap-fill")
+    return flags
 
 
 #: Declared clean end of a match whose automatic point ledger is empty (``run`` writes it
@@ -314,11 +566,12 @@ class Runner:
                 # TENNIS_TRACKING_LEASE=passes: tracking leases each GPU pass itself.
                 name == "tracking" and tracking_lease_per_pass()
             )
-            with gpu_lease.environment(name) if leased else contextlib.nullcontext():
-                if callback is None:
-                    subprocess.run(command, cwd=REPO, check=True)
-                else:
-                    callback()
+            if leased:
+                self._run_leased(name, command, callback)
+            elif callback is None:
+                subprocess.run(command, cwd=REPO, check=True)
+            else:
+                callback()
             write_stage_receipt(
                 out_dir=self.out_root,
                 stage=name,
@@ -329,10 +582,35 @@ class Runner:
             )
         self.receipts[name] = receipt_path(self.out_root, name)
 
+    def _run_leased(self, name: str, command: list[str], callback) -> None:
+        """Run one GPU stage under its own lease (F9, pin-fix 2026-11-12).
+
+        A command gets the lease in its own ``env``; nothing edits ``os.environ``, so pool
+        threads of a concurrent block cannot see (and silently inherit) a sibling's lease.
+        A callback outside a concurrent block keeps the process-wide export it always had
+        (its in-process code may read ``os.environ``); inside one it gets the lease through
+        ``gpu_lease.stage_env`` only. A stage that ran without a lease of its own while
+        leasing is on is logged (``gpu_lease.log_unleased``) for the receipt.
+        """
+        if callback is not None and self._pool is None:
+            with gpu_lease.environment(name) as grant:
+                if grant.kind not in ("off", "held"):
+                    gpu_lease.log_unleased(name, grant.kind)
+                callback()
+            return
+        with gpu_lease.lease_grant(name) as grant:
+            if grant.kind not in ("off", "held"):
+                gpu_lease.log_unleased(name, grant.kind)
+            if callback is None:
+                subprocess.run(command, cwd=REPO, check=True, env=grant.env())
+            else:
+                callback()
+
 
 def _run_many(commands: list[list[str]]) -> None:
+    # stage_env: inside a GPU stage's lease (this thread's), its card; else os.environ.
     for command in commands:
-        subprocess.run(command, cwd=REPO, check=True)
+        subprocess.run(command, cwd=REPO, check=True, env=gpu_lease.stage_env())
 
 
 def _write_selected_point_map(ledger: Path, destination: Path, selected: int) -> None:
@@ -484,6 +762,26 @@ def tracking_outputs(
     ]
 
 
+SHOT_CUT_FLOOR_SWITCH = "TENNIS_SHOT_CUT_FLOOR"
+
+
+def shot_cut_floor_args() -> list[str]:
+    """``--shot-cut-floor X`` when ``TENNIS_SHOT_CUT_FLOOR`` is a positive number, else nothing.
+
+    clay-grass-push (2026-11-06): the active-play shot gate cuts at median + 8 MAD of the clip's
+    thumbnail differences with no absolute floor, so low-motion wide shots on grass/clay split
+    into 4+ shots of the same play camera and the point is held (``multiple_camera_shots``).
+    Default off: the command (and so the stage cache key) is unchanged when unset or 0.
+    """
+    raw = os.environ.get(SHOT_CUT_FLOOR_SWITCH, "").strip().lower()
+    if raw in ("", "0", "off", "0.0"):
+        return []
+    value = float(raw)
+    if not value > 0:
+        raise ValueError(f"{SHOT_CUT_FLOOR_SWITCH} must be a positive number or off: {raw!r}")
+    return ["--shot-cut-floor", f"{value:g}"]
+
+
 def point_gate_commands(
     python: str,
     out: Path,
@@ -516,6 +814,7 @@ def point_gate_commands(
             *(["--native-actor-continuity"] if native_actor_continuity else []),
             *(["--native-cut-continuity"] if native_cut_continuity else []),
             *(["--court-anchor-camera"] if court_anchor_camera else []),
+            *shot_cut_floor_args(),
         ],
         [
             python,
@@ -1679,6 +1978,7 @@ def run(args: argparse.Namespace) -> Path:
                 os.fspath(match_out),
                 "--fps",
                 "1",
+                *score_reading_switch_flags("score_reading", args.video, match_id=args.match_id),
             ],
             [],
             [
@@ -1698,6 +1998,7 @@ def run(args: argparse.Namespace) -> Path:
                 os.fspath(args.video),
                 "--out",
                 os.fspath(match_out),
+                *serve_audio_switch_flags(),
             ],
             [],
             [match_out / "serve_audio_peaks_v1.csv", match_out / "serve_audio_flux_v1.npz"],
@@ -1710,7 +2011,9 @@ def run(args: argparse.Namespace) -> Path:
         if segmentation == "serve":
             view_head, serve_head = resolve_segmentation_models(args.segmentation_models)
         if segmentation == "serve":
-            long_shot_windows = getattr(args, "long_shot_view_windows", False)
+            long_shot_windows = getattr(args, "long_shot_view_windows", False) or (
+                os.environ.get("TENNIS_PC_LONG_SHOT_VIEWS", "off") == "on"
+            )
             runner.stage(
                 "shot_boundaries",
                 [
@@ -1775,6 +2078,7 @@ def run(args: argparse.Namespace) -> Path:
                     "--model",
                     os.fspath(view_head),
                     *(["--long-shot-windows"] if long_shot_windows else []),
+                    *point_capture_switch_flags("shot_views"),
                 ],
                 [view_head],
                 [
@@ -1820,6 +2124,8 @@ def run(args: argparse.Namespace) -> Path:
                         if getattr(args, "points_only_boards", False)
                         else []
                     ),
+                    *point_capture_switch_flags("score_state"),
+                    *score_reading_switch_flags("score_state", match_id=args.match_id),
                     "--out",
                     os.fspath(match_out),
                 ],
@@ -1840,6 +2146,8 @@ def run(args: argparse.Namespace) -> Path:
                     os.fspath(serve_head),
                     "--score-runs",
                     os.fspath(match_out / "score_state_v1.csv"),
+                    *segmentation_switch_flags(),
+                    *point_capture_switch_flags("serve_attempts"),
                     *(
                         ["--observation-scope", "structural_context"]
                         if getattr(args, "attempt_observation_scope", "predicted")
@@ -1847,7 +2155,7 @@ def run(args: argparse.Namespace) -> Path:
                         else []
                     ),
                 ],
-                [serve_head],
+                [serve_head, *point_capture_r2_inputs()],
                 [match_out / "serve_attempts_v1.csv"],
                 dependencies=("shot_views", "player_boxes", "serve_audio", "score_state"),
             )
@@ -1873,6 +2181,8 @@ def run(args: argparse.Namespace) -> Path:
                 os.fspath(ledger),
                 "--report",
                 os.fspath(ledger_report),
+                *point_capture_switch_flags("point_ledger"),
+                *score_reading_switch_flags("point_ledger"),
             ]
             ledger_dependencies = ("serve_attempts", "serve_audio")
         else:
@@ -2098,6 +2408,7 @@ def run(args: argparse.Namespace) -> Path:
             *(["--native-cut-continuity"] if native_cut_continuity else []),
             *(["--retained-play-scope"] if retained_play_scope else []),
             *(["--court-anchor-camera"] if court_anchor_camera else []),
+            *shot_cut_floor_args(),
         ],
         [
             DEFAULT_GATES,
@@ -2248,10 +2559,23 @@ def run(args: argparse.Namespace) -> Path:
             live_shot_camera=getattr(args, "live_shot_camera", False),
         )
     ]
+    # Default off: the stage command, inputs and outputs are then exactly the primary ones.
+    spotter_union = bool(getattr(args, "event_spotter_union", False))
+    event_commands = event_spotter_union.stage_commands(
+        event_commands,
+        enabled=spotter_union,
+        python=python,
+        root=args.out,
+        match_id=args.match_id,
+        video=processing_video,
+        fps=fps,
+        device=args.device,
+    )
     runner.stage(
         "event_inference",
-        event_commands[0],
+        event_spotter_union.stage_fingerprint(event_commands),
         [
+            *([processing_video, *event_spotter_union.stage_inputs()] if spotter_union else []),
             args.event_model,
             work_manifest_path,
             active,
@@ -2283,6 +2607,7 @@ def run(args: argparse.Namespace) -> Path:
                 if getattr(args, "native_net_evidence", False)
                 else []
             ),
+            *(event_spotter_union.stage_outputs(args.out) if spotter_union else []),
         ],
         lambda: _run_many(event_commands),
         dependencies=("point_gates", "tracking", "postseg_base"),
@@ -2654,6 +2979,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--native-ground-evidence",
         action="store_true",
         help="optional native ground decoder evidence; default disabled",
+    )
+    parser.add_argument(
+        "--event-spotter-union",
+        action="store_true",
+        help="add secondary event rows from the whole-frame E2E-Spot tennis spotter by the "
+        "frozen union rule (cv.pipeline.event_spotter_union); default disabled",
     )
     parser.add_argument(
         "--live-shot-camera",

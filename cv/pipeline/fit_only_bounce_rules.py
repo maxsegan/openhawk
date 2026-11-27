@@ -38,6 +38,14 @@ Rules:
 
 Detector-supplied bounces next to an emitted net hit are a diagnostic only, never demoted.
 
+An unwitnessed inside fit-only bounce that is a latent terminal ground of its verdict row
+(``s6_terminal_latent_grounds`` receipt, present only with S6 ``terminal_latent_grounds=on``) is
+witnessed by the ball track when the track follows the fit past it
+(``s6_terminal_latent_grounds.track_witness``); rows without that receipt are unchanged. An
+interior latent ground (``s6_interior_latent_ground`` receipt, only with
+``TENNIS_S6_INTERIOR_LATENT_GROUND=on``) is witnessed when the track follows the fit on both
+sides of it (``s6_interior_latent_ground.track_witness``).
+
 Switch ``TENNIS_FIT_ONLY_BOUNCE_RULES`` (``off`` default = today's output, the rollback; ``on``).
 """
 
@@ -51,6 +59,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
+
+from cv.pipeline import s6_interior_latent_ground as _interior_latent
+from cv.pipeline import s6_terminal_latent_grounds as _terminal_latent
 
 RULES_VERSION = "fit_only_bounce_rules_v1"
 SWITCH = "TENNIS_FIT_ONLY_BOUNCE_RULES"
@@ -323,6 +334,22 @@ def evaluate_result(
                     bounce_p_pm1=detector.bounce_p_pm1(clip, fitted),
                 )
             )
+        projection = (case.get("measurement") or {}).get("native_projection") or []
+        for b in bounces:
+            # terminal_latent_grounds: a latent terminal ground the ball track follows is
+            # witnessed by the track (only rows carrying that receipt; s6_terminal_latent_grounds).
+            if b["reason"] == UNWITNESSED and (
+                track := _terminal_latent.track_witness(vf, projection, b["fitted_frame"])
+            ):
+                b.update(reason=None, witnessed=True, witness=_terminal_latent.TRACK_WITNESS)
+                b["track_evidence"] = track
+            # interior latent ground (TENNIS_S6_INTERIOR_LATENT_GROUND): the track follows the
+            # fit on both sides of it (only rows carrying that receipt; s6_interior_latent_ground).
+            elif b["reason"] == UNWITNESSED and (
+                track := _interior_latent.track_witness(vf, projection, b["fitted_frame"])
+            ):
+                b.update(reason=None, witnessed=True, witness=_interior_latent.TRACK_WITNESS)
+                b["track_evidence"] = track
         reasons = sorted({b["reason"] for b in bounces if b["reason"]}, key=REASONS.index)
         out[span] = {
             "rules_version": RULES_VERSION,

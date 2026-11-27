@@ -339,6 +339,25 @@ def wrap(model, model_name: str, weights: str, device: int, input_hw=(288, 512))
         return model
 
 
+PINNED_D2H = "TENNIS_BALL_PINNED_D2H"
+
+
+def to_host(tensor):
+    """``tensor.cpu().numpy()``; with ``TENNIS_BALL_PINNED_D2H=1`` (default off, flops-audit
+    2026-10-27) the copy lands in page-locked host memory (torch's caching host allocator).
+
+    The trackers copy every batch's float32 heatmaps back; into pageable memory that ran at
+    1.6-3.2 GB/s on the production box (pinned: ~55 GB/s), as a synchronous copy the card
+    waits on. The values are the same bytes either way."""
+    if os.environ.get(PINNED_D2H, "0") != "1" or tensor.device.type != "cuda":
+        return tensor.cpu().numpy()
+    import torch
+
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    host.copy_(tensor)
+    return host.numpy()
+
+
 def is_half(model) -> bool:
     """True when ``model`` expects fp16 inputs (a TensorRT engine or the torch fallback)."""
     return isinstance(model, TrtModel) or str(getattr(model, "_ball_engine", "")).startswith(

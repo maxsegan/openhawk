@@ -172,6 +172,7 @@ ok('singles net has no collision surface beyond its posts', () => {
   assert(Math.abs(f(5.485) - 0.914) < 1e-6);
   assert(Math.abs(f(0.456) - 1.07) < 1e-6);
   assert(Math.abs(f(10.514) - 1.07) < 1e-6);
+  assert(Math.abs(f((5.485 + 10.514) / 2) - (0.914 + 0.156 / 4)) < 1e-6);
 });
 
 ok('frameIndexAtTime binary search', () => {
@@ -907,6 +908,115 @@ ok('all pieces draw together with original flight numbers and an open join', () 
   assert.throws(() => C.allPiecesView(source, [{entry: entries[0], child: children[0]}, {entry: entries[1], child: children[1]}]));
 });
 
+// Component 0 (flights 0, 1) failed on flight 1; its split child refit flight 1 alone and
+// the source verdict emitted it. The export lists it after the ordinary entries.
+function splitFixture() {
+  const f = twoPieceFixture();
+  const {source, entries, children} = f;
+  children[0].per_flight.flights[1].accepted = false;
+  children[0].per_flight.accepted_flight_count = 1;
+  children[0].bounces.push({segment: 'flight_01', frame: 5, t: 10.2, x: 4, y: 4, z: 0});
+  children[0].net_collisions = [{frame: 5, t: 10.2, x: 4, y: 4, z: 0.9}, {frame: 2.5, t: 10.1, x: 1, y: 1, z: 0.9}];
+  const mapping = {flights: [1], contacts: [1, 2], events: [1, 2]};
+  const entry = {point: 'source__component_0__split_1', parent_source_key: 'source', component_index: 0,
+    file: 'source__component_0__split_1.json', count_in_source_denominator: false, n_frames: 3,
+    split_local_flight_index: 1, split_original_flight_index: 1, split_fallback: true,
+    span_key: '0.1', local_to_original: mapping};
+  const component = {component_index: 0, original_flight_indices: [1], original_contact_indices: [1, 2],
+    local_to_original: mapping, split_parent_component_index: 0, split_local_flight_index: 1};
+  const frame = children[0].frames.frame;
+  const xs = [null, null, null, 40, 50, 60, null, null, null, null];
+  const child = {...children[0], point: entry.point, clip: 'split',
+    contact_component_scope: {plan_sha256: 'hash', component},
+    frames: {frame, t: children[0].frames.t, x: xs, y: xs, z: xs.map((x) => (x == null ? null : 2)),
+      segment: xs.map((x) => (x == null ? null : 'flight_00'))},
+    contacts: [{index: 0, frame: 4, t: 10.16, x: 4, y: 4, z: 1}, {index: 1, frame: 6, t: 10.24, x: 6, y: 6, z: 1}],
+    bounces: [{segment: 'flight_00', frame: 5, t: 10.2, x: 50, y: 50, z: 0}],
+    net_collisions: [],
+    per_flight: {complete_point: false, accepted_flight_count: 1, flight_count: 1, gaps: [],
+      flights: [{flight_index: 0, accepted: true, role: 'split'}]}};
+  const plan = source.original_source_plan;
+  plan.components[0].original_flight_indices = [0, 1];
+  plan.components[1].original_flight_indices = [2];
+  source.component_scenes = [...entries, entry];
+  for (const [index, x] of [[0, 1], [1, 7], [2, 9]]) {
+    const doc = [children[0], children[1], child][index];
+    doc.video_overlay = {frames: [4, 5].map((n) => ({frame: n, fitted_projection: [x, x]}))};
+  }
+  return {source, entries, children, entry, child};
+}
+
+ok('a split-fallback child is its own span keyed by component and local flight', () => {
+  const {source, entries, children, entry, child} = splitFixture();
+  const spans = C.supportedSpans(source);
+  eq(spans.map((span) => span.key), ['0', '0.1', '1']);
+  eq([spans[1].startFrame, spans[1].endFrame], [4, 6]);
+  assert.strictEqual(C.spanKey(entry), '0.1');
+  assert.strictEqual(C.spanKey(entries[0]), '0');
+  const view = C.componentView(source, entry, child);
+  assert.strictEqual(view.selected_component, 0);
+  assert.strictEqual(view.selected_span, '0.1');
+  assert.strictEqual(view.frames, child.frames);
+  // The parent still opens on its own and is not mistaken for the split child.
+  const parent = C.componentView(source, entries[0], children[0]);
+  assert.strictEqual(parent.selected_component, 0);
+  assert.strictEqual('selected_span' in parent, false);
+  assert.throws(() => C.componentView(source, entry, children[0]), /original source binding/);
+  assert.throws(() => C.componentView(source, entries[0], child), /original source binding/);
+  assert.strictEqual(C.pieceLabel(0), '1');
+  assert.strictEqual(C.pieceLabel('0.1'), '1.2');
+});
+
+ok('a split child binds only to its parent flight and contact pair', () => {
+  for (const mutate of [
+    (f) => { f.entry.local_to_original = {...f.entry.local_to_original, flights: [2]}; },
+    (f) => { f.entry.local_to_original = {...f.entry.local_to_original, contacts: [0, 1]}; },
+    (f) => { f.entry.local_to_original = {...f.entry.local_to_original, events: [3]}; },
+    (f) => { delete f.entry.local_to_original; },
+    (f) => { f.entry.split_original_flight_index = 0; },
+    (f) => { f.entry.split_local_flight_index = 2; },
+    (f) => { f.entry.component_index = 1; },
+    (f) => { f.entry.span_key = '0.0'; },
+    (f) => { f.entry.parent_source_key = 'foreign'; },
+    (f) => { f.entry.file = f.source.component_scenes[0].file; },
+    (f) => { f.source.component_scenes.push({...f.entry, file: 'again.json'}); },
+    // Split entries never make up an ordinary component's place in the roster.
+    (f) => { f.source.component_scenes.splice(1, 1); },
+  ]) {
+    const f = splitFixture(); mutate(f);
+    assert.throws(() => C.supportedSpans(f.source));
+  }
+  const f = splitFixture();
+  f.child.contact_component_scope = {...f.child.contact_component_scope,
+    component: {...f.child.contact_component_scope.component, split_local_flight_index: 0}};
+  assert.throws(() => C.componentView(f.source, f.entry, f.child), /original source binding/);
+});
+
+ok('all pieces draw the split child accepted fit in place of the parent rejected flight', () => {
+  const {source, entries, children, entry, child} = splitFixture();
+  const view = C.allPiecesView(source, [{entry: entries[1], child: children[1]},
+    {entry, child}, {entry: entries[0], child: children[0]}]);
+  const f = view.frames;
+  eq(f.piece, [null, 0, 0, '0.1', '0.1', '0.1', 1, 1, 1, null]);
+  eq(f.x, [null, 1, 2, 40, 50, 60, 8, 7, 6, null]);
+  eq(f.segment, [null, 'flight_00', 'flight_00', 'flight_01', 'flight_01', 'flight_01', 'flight_02', 'flight_02', 'flight_02', null]);
+  assert.strictEqual(view.piece_overlap_frames, 1);  // frame 6: split child and piece 1
+  eq(view.per_flight.flights.map((row) => [row.flight_index, row.piece, row.accepted]),
+    [[0, 0, true], [1, '0.1', true], [2, 1, true]]);
+  eq(view.per_flight.accepted_flight_indices, [0, 1, 2]);
+  eq(view.bounces.map((row) => [row.segment, row.piece, row.x]),
+    [['flight_00', 0, 1], ['flight_01', '0.1', 50], ['flight_02', 1, 1]]);
+  eq(view.net_collisions.map((row) => row.frame), [2.5]);
+  eq(view.video_overlay.frames.map((row) => row.fitted_projection), [[9, 9], [9, 9]]);
+  eq(view.piece_joins.map((join) => [join.from_piece, join.to_piece]), [[0, '0.1'], ['0.1', 1]]);
+  eq(view.all_pieces.map((row) => row.key ?? row.component_index), [0, '0.1', 1]);
+  assert(C.trajectoryRuns(view).every(([a, b]) => f.piece[a] === f.piece[b]));
+  // The parent alone still shows its own (rejected) fit of that flight.
+  const both = C.allPiecesView(source, [{entry: entries[0], child: children[0]}, {entry: entries[1], child: children[1]}]);
+  eq(both.frames.x, [null, 1, 2, 3, 4, 5, 8, 7, 6, null]);
+  eq(both.video_overlay.frames.map((row) => row.fitted_projection), [[1, 1], [1, 1]]);
+});
+
 ok('piece views draw the attempt-level automatic overlay layer', () => {
   const {source, entries, children} = twoPieceFixture();
   const layer = {schema: 'automatic_flight_overlay_v1', frames: [{frame: 2, court: [[0, 0, 1, 1]]}]};
@@ -964,6 +1074,24 @@ ok('navigation walks audit set, match, point, and the next flight', () => {
   assert(C.overlayUserUnits(1920, 1080, 480, 270, 8) > 20);
 });
 
+
+ok('flightIssues matches attempt and start frame; matchIssues orders open first', () => {
+  const layer = {
+    issues: {
+      rifle_spin_free: { title: 'rifle', severity: 'medium', status: 'affected' },
+      fit_only_bounce_v1: { title: 'fit only', severity: 'medium', status: 'cured' },
+      gpu_cpu_fit_disparity: { title: 'gpu', severity: 'medium', status: 'exposed' },
+    },
+    flights: { m__pt0001: { '30.0': { fit_only_bounce_v1: 'cured' } } },
+  };
+  eq(C.flightIssues(layer, { point: 'm__pt0001' }, 30.01), { fit_only_bounce_v1: 'cured' });
+  eq(C.flightIssues(layer, { point: 'm__pt0001__component_1' }, 30), { fit_only_bounce_v1: 'cured' });
+  eq(C.flightIssues(layer, { point: 'm__pt0001' }, 31), {});
+  eq(C.flightIssues(null, { point: 'm__pt0001' }, 30), {});
+  eq(C.matchIssues(layer).map(([id]) => id), ['rifle_spin_free', 'gpu_cpu_fit_disparity', 'fit_only_bounce_v1']);
+  eq(C.dataVersionLayerUrl({ points: [{ key: 'atp_m__pt0003' }] }), '../../data_version/atp_m.json');
+  eq(C.dataVersionLayerUrl({ points: [] }), null);
+});
 
 ok('bestEffortFlights keys by attempt, keeps the component span and times samples', () => {
   const layer = { points: { m__pt0001: [

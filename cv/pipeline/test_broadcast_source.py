@@ -1,3 +1,6 @@
+import json
+import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -355,10 +358,18 @@ def test_restore_switch_sees_a_doubling_behind_a_still_picture(monkeypatch) -> N
     monkeypatch.setattr(broadcast_source, "_kept_sample_frames", with_still)
     metadata = {"fps": 50.0, "duration_seconds": 600.0}
 
+    monkeypatch.setenv("TENNIS_FRAME_CADENCE_LONG_HOLD", "legacy")
     legacy = broadcast_source.source_cadence(Path("source.mp4"), metadata, point_gate=False)
+    monkeypatch.delenv("TENNIS_FRAME_CADENCE_LONG_HOLD")
+    # The default long-hold policy sees the doubling behind the still without restore too:
+    # the still breaks the heal pattern, so it is refused, or point-gated by default.
+    seen = broadcast_source.source_cadence(Path("source.mp4"), metadata, point_gate=False)
+    gated = broadcast_source.source_cadence(Path("source.mp4"), metadata)
     restored = broadcast_source.source_cadence(Path("source.mp4"), metadata, restore=True)
 
     assert legacy["decision"] == "usable"
+    assert seen["decision"] == "rejected"
+    assert gated["decision"] == "point_gated"
     assert restored["decision"] == "restored"
     assert restored["processing_fps"] == 25.0
 
@@ -500,3 +511,73 @@ def test_samples_on_the_nominal_clock_replace_a_disagreeing_container_average(mo
     assert result["decision"] == "usable"
     assert metadata["fps"] == result["processing_fps"] == nominal
     assert metadata["container_average_fps"] == 59.8802624294012
+
+
+def _source_outputs(out: Path) -> dict[str, bytes]:
+    files = {}
+    for path in sorted(out.rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            if path.name == "source_integrity.json":
+                record = json.loads(data)
+                record["cadence"].get("full_timebase", {}).pop("elapsed_seconds", None)
+                data = json.dumps(record, sort_keys=True).encode()
+            files[str(path.relative_to(out))] = data
+    return files
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("decision", ["usable", "rejected"])
+def test_source_audit_overlap_writes_the_same_files(monkeypatch, tmp_path, decision) -> None:
+    """TENNIS_SOURCE_AUDIT_OVERLAP=on: overlay pass beside the audit, same bytes; a rejected
+    source still raises and leaves the same integrity record."""
+    import subprocess
+    import sys
+
+    video = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=25",
+            "-t",
+            "4",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        check=True,
+    )
+    results = {}
+    for arm in ("off", "on"):
+        out = tmp_path / arm
+        env = {**os.environ, "TENNIS_SOURCE_AUDIT_OVERLAP": arm, "TENNIS_VIDEO_DECODE": "cpu"}
+        code = subprocess.run(
+            [sys.executable, "-c", _RUN_SOURCE, str(video), str(out), decision],
+            env=env,
+            cwd=Path(__file__).resolve().parents[2],
+        ).returncode
+        results[arm] = (
+            code,
+            _source_outputs(out)
+            if decision == "usable"
+            else (out / "source_integrity.json").read_bytes(),
+        )
+    assert results["on"] == results["off"]
+    assert results["on"][0] == (0 if decision == "usable" else 1)
+
+
+_RUN_SOURCE = """
+import sys
+from cv.pipeline import broadcast_source as bs
+video, out, decision = sys.argv[1:4]
+if decision == "rejected":
+    bs.source_cadence = lambda *a, **k: {"schema": "source_cadence_audit_v1", "decision": "rejected",
+        "action": "discard_invalid_timebase", "reason": "test"}
+sys.argv = ["broadcast_source", "--video", video, "--out", out]
+bs.main()
+"""

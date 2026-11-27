@@ -213,3 +213,47 @@ def test_persistent_multidetector_hotspot_without_motion_is_removed() -> None:
 
     assert hotspots
     assert all(not candidates for candidates in filtered.values())
+
+
+def test_independent_detector_agreement_does_not_multiply_crop_votes():
+    from ball_track_consensus import agreement_count
+
+    correlated = Candidate(
+        100, 100, 0.9, 0, ("sliding_wasb", "far_native_wasb", "branched_crop_wasb")
+    )
+    independent = Candidate(110, 100, 0.9, 0, ("sliding_wasb", "sliding_tracknetv2"))
+    assert agreement_count(correlated, DecoderConfig()) == 3
+    assert agreement_count(correlated, DecoderConfig(independent_detector_agreement=True)) == 1
+    assert agreement_count(independent, DecoderConfig(independent_detector_agreement=True)) == 2
+
+
+def test_independent_agreement_keeps_continuous_ball_over_correlated_crop_branch():
+    from dataclasses import replace
+
+    config = DecoderConfig(independent_detector_agreement=True, hotspot_min_frames=100)
+    frames = {}
+    for frame in range(1, 16):
+        moving = Candidate(100 + 8 * frame, 100, 0.85, 0, ("sliding_wasb", "sliding_tracknetv2"))
+        frames[frame] = [moving]
+        if 6 <= frame <= 10:
+            frames[frame].append(
+                Candidate(
+                    250 + frame,
+                    100,
+                    0.9,
+                    1,
+                    (
+                        "far_native_wasb",
+                        "sliding_wasb",
+                        "far_native_tracknetv2",
+                        "sliding_tracknetv2",
+                    ),
+                )
+            )
+    changed = dict(select_consistent_path(frames, 25, config))
+    assert all(changed[f] is not None and changed[f].x == 100 + 8 * f for f in frames)
+    # Disabling the new policy leaves the historical source-counting rule accessible.
+    assert (
+        replace(config, independent_detector_agreement=False).agreement_bonus
+        == config.agreement_bonus
+    )

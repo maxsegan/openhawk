@@ -20,7 +20,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from cv.pipeline.provenance import file_record, git_record
-from cv.pipeline import rich_ball_physics
+from cv.pipeline import rich_ball_physics, s6_rifle_spin
 from cv.pipeline.rich_ball_physics import MAX_SIMULATED_BOUNCES, R_BALL, simulate_with_spin
 
 if TYPE_CHECKING:
@@ -337,6 +337,13 @@ def chain(
                 "velocities": v[observed],
                 "bounces": bounces,
                 "net_hits": net_hits,
+                # TENNIS_S6_RIFLE_SPIN / TENNIS_S6_SPIN_TIE / lateral_kick: the decoded launch
+                # spin, recorded per flight (absent with every switch off)
+                **(
+                    {"launch_spin": s6_rifle_spin.launch_record(theta, float(start))}
+                    if scene.dynamics == "measured_240hz" and s6_rifle_spin.records_on()
+                    else {}
+                ),
             }
         )
         if (

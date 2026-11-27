@@ -804,6 +804,14 @@ def refine(
         if lo[index] > hi[index]:
             raise ValueError("first-contact interval lies outside the published search bound")
         initial[index] = float(np.clip(initial[index], lo[index], hi[index]))
+    # TENNIS_S6_RIFLE_SPIN: a racket hit makes almost no spin about the travel direction, so
+    # the rifle component's box narrows per flight (free = unchanged); the initializer is
+    # projected into it like the first-contact cut above.
+    from cv.pipeline import s6_rifle_spin
+
+    spin_offset = 3 * (n + 1) + 3 * n if shared_contact_states else 3 + 3 * n
+    rifle_record = s6_rifle_spin.flight_bounds(scene, initial, spin_offset)
+    s6_rifle_spin.apply(lo, hi, initial, rifle_record, spin_offset)
     if net_seed_candidate is not None:
         from cv.experiments.connected_shooting import observation_net_seed as net_seed
 
@@ -1344,15 +1352,18 @@ def refine(
 
             # Default off: GPU search, then this same SLSQP from the GPU point (refine_hook).
             solver = refine_hook.solver(call_arguments) if refine_hook.enabled() else minimize
+        from cv.experiments.connected_shooting import fit_finish
+
+        slsqp_arguments = dict(
+            method="SLSQP",
+            bounds=list(zip(lo / scale, hi / scale)),
+            constraints=constraints,
+            options=fit_finish.options(dict(maxiter=maxiter, ftol=optimizer_ftol)),
+        )
         try:
-            fitted = solver(
-                cost,
-                initial / scale,
-                method="SLSQP",
-                bounds=list(zip(lo / scale, hi / scale)),
-                constraints=constraints,
-                options=dict(maxiter=maxiter, ftol=optimizer_ftol),
-            )
+            fitted = solver(cost, initial / scale, **slsqp_arguments)
+            if solver is minimize:  # the GPU hook applies the same finish to its own polish
+                fitted = fit_finish.finish(minimize, cost, fitted, **slsqp_arguments)
         except search_budget.SearchDeadline:
             if incumbent is None or not incumbent.improved:
                 raise
@@ -1613,6 +1624,11 @@ def refine(
             )
     return dict(
         parameters=p.tolist(),
+        **(
+            {"rifle_spin": s6_rifle_spin.summary(p, rifle_record, spin_offset)}
+            if rifle_record is not None
+            else {}
+        ),
         **(
             {rally_cue.FIELD: first_contact_depth_cue}
             if first_contact_depth_cue is not None

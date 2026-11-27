@@ -212,6 +212,50 @@ def test_score_context_winner_from_next_point():
     assert ctx["a3"]["winner_row"] is None
 
 
+def test_score_context_tiebreak_point_server(monkeypatch):
+    base = dict(
+        score_source="score_grammar_v1",
+        server="1",
+        sets_won_1="0",
+        sets_won_2="0",
+        set_number="1",
+        games_1="6",
+        games_2="6",
+        score_confidence="1.0",
+    )
+    rows = [
+        (
+            f"a{k}",
+            base | dict(point_index=str(k), points_1=str(k), points_2="0", rally_t_start=str(k)),
+        )
+        for k in range(8)
+    ]
+    rows.append(
+        (
+            "g",
+            base
+            | dict(
+                point_index="9",
+                games_1="5",
+                games_2="4",
+                points_1="15",
+                points_2="0",
+                rally_t_start="99",
+            ),
+        )
+    )
+    ctx = pfc.score_context(rows)
+    assert [ctx[f"a{k}"]["server_row"] for k in range(8)] == [1, 2, 2, 1, 1, 2, 2, 1]
+    # one player, one end: point server and six-point end block
+    assert ctx["a1"]["game"] == ctx["a2"]["game"] == ctx["a5"]["game"] != ctx["a3"]["game"]
+    assert ctx["a5"]["game"] != ctx["a6"]["game"]  # same server, ends changed
+    assert ctx["g"]["game"] == ["1", "5", "4", "1"] and ctx["g"]["server_row"] == 1
+    monkeypatch.setenv(pfc.TIEBREAK_SERVER_SWITCH, "off")
+    ctx = pfc.score_context(rows)
+    assert {ctx[f"a{k}"]["server_row"] for k in range(8)} == {1}
+    assert ctx["a0"]["game"] == ctx["a7"]["game"] == ["1", "6", "6", "1"]
+
+
 def test_hitter_reach():
     d = dense([5, -0.5, 2.8], [5, 18, 0.03], bounces=[(50.0, [5, 18, 0.03])])
     assert status("hitter_reach", point(flight(d, role="serve"))) == ("pass", [])

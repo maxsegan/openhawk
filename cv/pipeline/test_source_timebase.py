@@ -1,6 +1,7 @@
 import math
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -137,3 +138,69 @@ def test_local_defects_are_located_but_a_later_phase_shift_is_not():
     assert report["invalid_frames"] == 15
     assert report["local_defect_frames"] == 1
     assert report["local_defect_spans"] == [[6, 6, 4 / 25, 7 / 25]]
+
+
+def _encode(path: Path, codec: str) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=25",
+            "-t",
+            "1",
+            "-c:v",
+            codec,
+            "-threads",
+            "1",
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="ffmpeg")
+def test_vp9_clock_is_read_on_the_cpu_not_nvdec(tmp_path, monkeypatch):
+    from cv.pipeline import source_timebase
+
+    video = _encode(tmp_path / "vp9.webm", "libvpx-vp9")
+    calls = []
+    monkeypatch.setattr(
+        source_timebase, "_audit_on_nvdec", lambda *args, **kwargs: calls.append(args)
+    )
+    monkeypatch.delenv(source_timebase.VP9_CPU_CLOCK_SWITCH, raising=False)
+    report = audit_source_timebase(video, 25.0)
+    assert calls == []
+    assert report["video_codec"] == "vp9" and report["nvdec_skipped_for_codec"] is True
+    assert report["nominal_timeline_valid"] is True and report["frames"] == 25
+    # Switch off: the NVDEC audit is consulted again (it returns None here, so the CPU decides).
+    monkeypatch.setenv(source_timebase.VP9_CPU_CLOCK_SWITCH, "off")
+    report = audit_source_timebase(video, 25.0)
+    assert len(calls) == 1 and "video_codec" not in report
+
+
+@pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="ffmpeg")
+def test_other_codecs_still_try_nvdec(tmp_path, monkeypatch):
+    from cv.pipeline import source_timebase
+
+    video = _encode(tmp_path / "h264.mp4", "libx264")
+    calls = []
+    monkeypatch.setattr(
+        source_timebase, "_audit_on_nvdec", lambda *args, **kwargs: calls.append(args)
+    )
+    report = audit_source_timebase(video, 25.0)
+    assert len(calls) == 1
+    assert report["video_codec"] == "h264" and report["nvdec_skipped_for_codec"] is False
+
+
+def test_vp9_clock_switch_rejects_unknown_values(monkeypatch):
+    from cv.pipeline import source_timebase
+
+    monkeypatch.setenv(source_timebase.VP9_CPU_CLOCK_SWITCH, "maybe")
+    with pytest.raises(ValueError, match="on or off"):
+        source_timebase.cpu_clock_codecs()

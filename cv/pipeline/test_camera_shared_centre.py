@@ -114,3 +114,82 @@ def test_apply_match_rewrites_cameras_and_abstains_on_inconsistent_views(tmp_pat
     assert receipt["status"] == "abstained"
     with np.load(tmp_path / csc.CAMERA) as data:
         assert np.allclose(data["P"], stretched)
+
+
+def test_pinned_centre_reuses_another_runs_receipt_instead_of_fitting(tmp_path, monkeypatch):
+    truth = _views(12)
+    clips = np.array([f"pt{i:04d}" for i in range(12)])
+
+    def write(directory, projections):
+        directory.mkdir()
+        np.savez_compressed(
+            directory / csc.POINT_CAMERA,
+            clips=clips,
+            frames=np.arange(12, dtype=np.int32),
+            P=projections,
+            reliable=np.ones(12, bool),
+        )
+
+    write(tmp_path / "off", _wrong_vertical(truth, 0.7))
+    reference = csc.apply_match(tmp_path / "off")
+    # other windows: a different view set would fit a (slightly) different centre
+    write(tmp_path / "on", _wrong_vertical(_views(12, seed=5), 0.8))
+    monkeypatch.setenv(csc.PIN_ENV, str(tmp_path / "off" / csc.RECEIPT))
+    receipt = csc.apply_match(tmp_path / "on")
+    assert receipt["status"] == "applied" and receipt["pinned_from"].endswith(csc.RECEIPT)
+    assert receipt["solution"]["centre"] == reference["solution"]["centre"]
+    with np.load(tmp_path / "on" / csc.CAMERA) as data:
+        assert np.allclose(
+            csc.camera_centre(data["P"][0]), reference["solution"]["centre"], atol=1e-4
+        )
+
+
+def test_tight_view_clips_read_from_court_evidence(tmp_path):
+    import json
+
+    from cv.pipeline import camera_shared_centre as shared
+
+    assert shared.tight_view_clips(tmp_path) == set()
+    (tmp_path / shared.COURT_EVIDENCE).write_text(
+        json.dumps(
+            {
+                "rows": [
+                    {"point": 1, "status": "direct"},
+                    {"point": 4, "status": "direct", "view_envelope": "tight"},
+                    {"point": 5, "status": "direct", "view_envelope": "wide"},
+                ]
+            }
+        )
+    )
+    assert shared.tight_view_clips(tmp_path) == {"pt0004"}
+
+
+def test_rescued_views_are_left_out_of_the_fit_when_excluded(tmp_path, monkeypatch):
+    from cv.pipeline import camera_cal
+
+    truth = _views(12)
+    clips = np.array([f"pt{i:04d}" for i in range(12)])
+    # four rescued views from a camera low beside the court: they would break the shared fit
+    rng = np.random.default_rng(3)
+    side = np.array([-8.0, 11.9, 4.0])
+    projections = truth.copy()
+    sources = np.array(["observed_connected_tape_top_envelope"] * 12)
+    for i in range(0, 12, 2):
+        target = np.array([5.485 + rng.normal(0, 1.5), 11.9 + rng.normal(0, 2.0), 0.0])
+        projections[i] = _look_at(side, target, 2500.0)
+        sources[i] = camera_cal.TAPE_VERIFY_SOURCE
+    np.savez_compressed(
+        tmp_path / csc.POINT_CAMERA,
+        clips=clips,
+        frames=np.arange(12, dtype=np.int32),
+        P=projections,
+        reliable=np.ones(12, bool),
+        net_cord_source=sources,
+    )
+    monkeypatch.delenv(camera_cal.RESCUE_SHARED_ENV, raising=False)
+    assert csc.apply_match(tmp_path)["status"] == "abstained"
+    monkeypatch.setenv(camera_cal.RESCUE_SHARED_ENV, "exclude")
+    receipt = csc.apply_match(tmp_path)
+    assert receipt["rescued_rows_excluded_from_fit"] == 6
+    assert receipt["status"] == "applied"
+    assert np.allclose(receipt["solution"]["centre"], TRUE_CENTRE, atol=0.05)

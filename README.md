@@ -9,9 +9,9 @@ and no agent in the loop at inference.
 This repository is the code release for the research paper *OpenHawk: Physics-Based 3D Tennis
 Tracking from Broadcast Video*; OpenHawk is also the name of the released dataset. It contains
 the automatic pipeline and everything it imports; research experiments are not included. It is
-research code: it is written to be read and rerun, not packaged as a library. Released data will
-be *processed outputs only* (3D flights, events, player poses, match metadata). No video is
-distributed; the [samples](#samples) below are 3D renders of the output plus a few reduced
+research code: it is written to be read and rerun, not packaged as a library. The released
+dataset ([Data](#data)) holds *processed outputs only* (3D flights, events, player poses, match
+metadata). No video is distributed; the [samples](#samples) below are 3D renders of the output plus a few reduced
 broadcast frames, one GIF and short clips, shown only to illustrate the output.
 
 ## How it works
@@ -119,15 +119,6 @@ pip install -e ".[cv,dev]"   # dependencies only; install the torch build for yo
 export TENNIS_DATA_ROOT=/path/to/tennis-data   # weights and outputs; run commands from the repo root
 ```
 
-To check a GPU machine before anything else (driver, every GPU, PyTorch cu128, NVDEC decode of a
-synthetic 1080p clip, optionally a tailnet link), run the standalone preflight. It needs no
-checkout, no sudo and no video, and installs into a throwaway folder it removes afterwards:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/maxsegan/openhawk/main/scripts/box_preflight.sh
-bash box_preflight.sh                              # add --coordinator <tailnet host> for the link check
-```
-
 ## Model weights
 
 The authors' trained weights (event model, ball crop fine-tunes, Stage-1 view and serve heads,
@@ -142,6 +133,12 @@ bash install_weights.sh      # needs TENNIS_DATA_ROOT
 
 **Built with DINOv3:** the Stage-1 view head is trained on Meta's DINOv3 features and ships with
 the DINOv3 License in the release.
+
+The second production run replaced the event model with a retrained one (event detector v3,
+passed to the runner as `--event-detector-v3-model CHECKPOINT --event-detector-v3-threshold
+0.9904934601338183` with its export sidecar) and added the racket path (Ultralytics
+`yolo26x-seg.pt` under `models/racket/`). The v3 checkpoint is not yet a release asset; without
+it the runner uses the `weights-v1` event model.
 
 Third-party weights (WASB-SBDT, Ultralytics YOLO and YOLO pose, torchvision, DINOv3, Qwen) come
 from their own distributors under their own licences. The 3D pose step adds no trained weights.
@@ -166,13 +163,21 @@ switches of the authors' production runs, each with what it does. Player names n
 metadata table (`match_metadata/matches.csv` under `TENNIS_DATA_ROOT`: match id, winner, loser,
 score); without it the viewer shows near/far.
 
-In production (one machine with four GPUs, several matches at once) a match takes a median of
-2.3 GPU-hours and 10.2 CPU-hours, and $0 in paid model calls with the default adjudication. The
+In production (one machine with four GPUs, several matches at once) a match of the second
+production run took a median of 1.43 GPU card-hours and 13.4 CPU-hours (final attempts only, so a
+lower bound), and $0 in paid model calls with the default adjudication. The
 paid VLM event cascade (Gemini Flash, then Claude Opus, via OpenRouter) is kept as a rollback
 behind `--event-adjudication paid` with a hard dollar cap; it needs `OPENROUTER_API_KEY` in the
 environment.
 
 Tests: `pytest -q` (slow physics fits need `--runslow`). Unit tests use synthetic fixtures only.
+
+## Data
+
+The OpenHawk dataset is on Hugging Face: https://huggingface.co/datasets/dothings/openhawk. It holds the processed outputs of
+both production runs described below (per-flight 3D paths, events, per-point and per-match
+tables, 3D player poses; no video, frames or broadcast images), under CC BY-NC 4.0. Its dataset
+card gives the schema and how each number in the results below is recounted from its fields.
 
 ## Results
 
@@ -198,8 +203,8 @@ docs/EVALUATION.md), not Hawk-Eye.
 
 - **Sealed** means one measurement on broadcasts nobody had opened, with no reruns after
   results were seen. The three sealed panels were measured on successive code versions; they
-  are not repeated draws of one system. A further sealed panel is reserved for the paper and has
-  not been measured.
+  are not repeated draws of one system. The Hawk-Eye matches sealed for the second production
+  run were read once after it (below).
 - Panel F refused 2 of 9 broadcasts by design (irregular frame cadence). Both rates are shown.
 - "Wrong accept" is an accepted flight that matches no labelled flight and is not explained as
   a post-point flight (a player knocking a dead ball back, emitted but tagged `after_point_end`)
@@ -207,47 +212,64 @@ docs/EVALUATION.md), not Hawk-Eye.
   panel F has about 4 wrong per 90 accepted.
 - Panel F labels were produced by Claude Opus 5.5. On panel C, Opus and GPT-6 Astra labels agreed
   on 97% of flight origins (75/77 recall, 75/79 precision).
-- **This code is newer than every sealed measurement.** Changes since panel F (fitter
+- **The labelled panels predate both production runs.** Changes since panel F (fitter
   adjudication, the event beam, the fit-only bounce rules, the post-fit checks, the best-effort
   tier, a shared camera centre per match, the bounce law refitted without the reserved
-  Hawk-Eye matches) were measured on development and fresh panels only (below).
+  Hawk-Eye matches, and the second run's point-ending rules) were measured on development and
+  fresh panels and on the sealed Hawk-Eye matches of the second run (below).
 
-### Production (unlabelled broadcasts)
+### Production runs (unlabelled broadcasts)
 
-Read on 2026-10-12 from the authors' production tracker (data generated 2026-10-12 07:32
-US Eastern). Production broadcasts carry no labels, so these are output counts, not accuracy.
+The pipeline has been run twice in production, on different matches; both runs are released
+([Data](#data)). The **first run** processed 1,000 broadcasts of professional ATP and WTA matches
+(2,102 hours of video) and froze its outputs on 2026-10-21. The **second run** used the next
+pipeline version (a series of pinned commits, from 2026-11-10) on 1,025 other matches
+(1,916 hours of video), counted at its cutoff of 2026-11-25 23:33 US Eastern: a frozen random
+draw of 959 matches plus 66 matches appended later with the same code, part of them chosen on
+the run's own strict share (so not a random sample). Failed matches count as zero. Production
+broadcasts carry no labels, so these are output counts, not accuracy.
 
-| measure | value | denominator | status |
-|---|---:|---|---|
-| matches processed | 372 (3 with no flights) | 385 finished (13 failed) of a 2,168-match queue | production |
-| validated flights | 198,854 | 372 matches | production |
-| validated yield | 51.5% | flight slots of 76,790 serve attempts | production |
-| extended yield (validated + best effort) | 61.6% | same, 369 matches | production |
-| complete points, validated | 13,686 (17.8%) | 76,790 serve attempts | production |
-| complete points, extended | 17,698 (23.0%) | 76,790 serve attempts | production |
-| 3D player pose coverage | 99.5% | player-frames in active play with a player box, 363 matches | production |
+| measure | first run | second run |
+|---|---:|---:|
+| matches (the one denominator) | 1,000 (all published; 5 with no attempts) | 1,025 (995 published, 30 failed; 4 published with no attempts) |
+| serve attempts | 206,270 | 209,092 |
+| validated 3D flights | 507,149 | 550,828 |
+| best-effort flights | 57,681 | 98,779 |
+| flight slots validated | 73.9% | 68.8% |
+| strict complete scoring points | 3,752 of 149,785 (2.5%) | 16,530 of 143,372 (11.5%) |
+| same, excluding matches held by the camera-fallback check | (no match held) | 12.2% of 135,516 (65 matches held) |
+| 3D player pose coverage (active-play player rows) | 99.5% | 99.6% |
+| median CPU-hours / GPU card-hours per match | 10.9 / 2.4 | 13.4 / 1.4 (final attempts only) |
+| paid model calls | $0 | $0 |
 
-- **Yield** here is (share of attempts with at least one flight of the tier) × (that tier's
-  flights / flight slots of those attempts). A **complete point** has every flight from the
-  serve to the end of the point in ONE connected fit; pieces of a point do not count. The
-  denominator is serve attempts (a point with a first-serve fault has two).
-- Most matches were processed before the fit-only bounce rules became part of the pipeline;
-  312 of them were re-tiered afterwards with the same frozen rules (2,734 flights demoted). The
-  post-fit checks have been on since 2026-10-11, so most production matches ran without them.
+- A **strict complete scoring point** has every shot from the serve to the end of the point in
+  ONE connected fit and an ending the point-ending rules support; pieces of a point do not count.
+  The second run has more ways to close a point: 8.9% of its strict points end on a detected
+  second bounce or on the score ledger rather than on fitted geometry. The first run's outputs
+  cannot be read with the second run's full ending rules, so the two shares are not a paired
+  comparison of the same matches.
+- First-run counts are after the fit-only bounce re-tier. The first run's released files leave
+  out 23 matches whose published video turned out to be wrong or mixed footage (see the
+  dataset card).
 
-**Wrong accepts in the validated tier**, estimated on fresh panels (production matches drawn
-before any output was read, judged by two independent VLM judges on rendered audits; not
-sealed):
+**Against Hawk-Eye, second run (sealed).** Thirty matches of the second run's draw with public
+Hawk-Eye data were sealed before the run started and read once after it; 28 were scored (one
+source refused for broken frame cadence, one held whole by the camera-fallback check), all 30 stay
+in the denominators. Of 14,198 matched validated bounces, 1.39% (95% match-bootstrap CI
+1.17-1.64%) are more than 2 m off, median 0.21 m; whether those large errors are real failures
+or scoring artefacts was not adjudicated. Validated flights cover 67.8% of Hawk-Eye's 22,512
+strikes on the 30 matches (coverage, not a count of correct flights). Of 540 strict complete
+points aligned to Hawk-Eye, 26 (4.8%, CI 2.6-7.1%) disagree on the winner, the in/out/net call or
+whether play went on; this check does not see path geometry.
 
-| change | panel | wrong accepts, without → with | cost | status |
-|---|---|---|---|---|
-| fit-only bounce rules | 8 matches, 1,234 points | 66/119 (55%) → 7/119 (5.9%) among validated flights with a fit-only bounce | validated yield 54.7% → 53.0%; complete points 265 → 239 (22 of the 26 removed judged wrong) | fresh panel; on in production since 2026-10-10 |
-| post-fit checks (rules above on in both arms) | 7 matches, 1,034 attempts | about 8.6% → 8.3% of all validated flights (≈177/2,064 → ≈171/2,048; from 60 sampled flights, 5 wrong, Wilson 4-18%) | validated yield 43.8% → 43.2%; complete points 201 → 200 | fresh panel; on in production since 2026-10-11 |
+**How often the output is wrong** (blind frontier-VLM judges on rendered audits, used for
+evaluation only, never at inference): 3 of 100 random validated flights of the first run are
+catastrophic (Wilson CI 1.0-8.5%). A random audit of the second run finds 8.1% (CI 2.6-16.2%) of
+the strict complete points it could judge wrong, and about 20% (9-34%) under a stricter second
+read of endings and last hitters.
 
-So roughly one validated flight in twelve is estimated wrong on these panels when both judges
-agree (about one in seven if either judge suffices). This judges every validated flight's 3D
-path visually, a stricter test than the sealed panels' unmatched-origin count, and the rates are
-not comparable.
+**This code is newer than both runs.** The tree is the automatic path at a commit of
+2026-11-27; every released match records the code commit that produced it.
 
 ## Limitations
 

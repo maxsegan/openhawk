@@ -560,3 +560,19 @@ def test_names_are_withheld_when_the_witnesses_disagree():
     assert all(row["near_name"] == "" and row["far_name"] == "" for row in payload["points"])
     assert names_are_safe(payload) is False
     assert names_by_clip(payload) == {}
+
+
+def test_server_row_is_the_tiebreak_point_server(monkeypatch):
+    from cv.pipeline import player_identity
+
+    row = {"server": 1, "games_1": 6, "games_2": 6, "points_1": "1", "points_2": "0"}
+    assert player_identity._server_row(row) == 2
+    assert player_identity._server_row(row | {"points_1": "?"}) is None  # unreadable points
+    assert (
+        player_identity._server_row(
+            {"server": 2, "games_1": 3, "games_2": 1, "points_1": "0", "points_2": "0"}
+        )
+        == 2
+    )
+    monkeypatch.setenv(player_identity.ENV_TIEBREAK_SERVER, "off")
+    assert player_identity._server_row(row) == 1

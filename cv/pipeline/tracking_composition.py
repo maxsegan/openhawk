@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from cv.pipeline import ball_gap_candidates, ball_selector_locks
 from cv.pipeline.paths import data_root, require_paths, tracker_root
 from cv.pipeline.resolution import resolve_player_boxes
 from cv.pipeline.torso_lock import filter_candidate_streams, restore_lock_gaps_file
@@ -48,7 +49,11 @@ MOTION_TRACKER_PATH = "cv/pipeline/ball_motion_tracker.py"
 # default-off lock_gap_carry. With --torso-lock-boxes absent the pool and rows are unchanged.
 # Re-pinned 2026-09-28 for the default-off --torso-lock-keep-joined
 # (MotionConfig.torso_lock_keep_joined); without it the torso filter is unchanged.
-MOTION_TRACKER_SHA256 = "c927ad090238524fe22e4bf848d8454d143b89cc4a66edf36b0349385145d080"
+# Re-pinned 2026-11-01 for the default-off guide_detour_continuity (s4-association); with
+# --guide-detour-continuity absent the rows and proposals are unchanged.
+# Re-pinned 2026-11-02 for the default-off guide_detour_replacement (s4-replacement, part (a)
+# of guide_detour_continuity alone); without either flag the rows and proposals are unchanged.
+MOTION_TRACKER_SHA256 = "3e230a525f3dd63a9ebfe56fc9333b671f505ccc0857a6c82bda7c6a5629eee9"
 # Artifacts of the two default-off ownership arms, named once so the launch surface, the
 # reuse check and the tests cannot drift from ball_motion_tracker.ownership_artifact_path.
 OWNERSHIP_ARTIFACT_NAME = "ball_track_joint_native1080_ownership_v1.csv"
@@ -78,6 +83,26 @@ TORSO_LOCK_INPUTS_NAME = "torso_lock_inputs_v1"
 TORSO_LOCK_GAP_RESTORE = True
 TORSO_UNFILTERED_TRACK_NAME = "ball_track_joint_native1080_unfiltered_v1.csv"
 TORSO_PRE_RESTORE_NAME = "ball_track_joint_native1080_torso_lock_pre_restore_v1.csv"
+# Default-off shoe/static-object chain filter (ball_selector_locks, TENNIS_BALL_SELECTOR_LOCKS),
+# applied after the torso filter and before the lock re-decode.
+SELECTOR_LOCK_INPUTS_NAME = "selector_lock_inputs_v1"
+SELECTOR_LOCK_REPORT_NAME = "ball_selector_locks_v1.json"
+# Default-off guide-detour continuity (MotionConfig.guide_detour_continuity, s4-association
+# lane): keep a strong in-gate ball chain when the coarse lock jumps onto a player or has no row.
+GUIDE_CONTINUITY_SWITCH = "TENNIS_BALL_GUIDE_CONTINUITY"
+
+
+# Part (a) of it alone (MotionConfig.guide_detour_replacement, s4-replacement lane): only the
+# lock-on-player replacement, no rows on frames without a lock row. Default off.
+GUIDE_REPLACEMENT_SWITCH = "TENNIS_BALL_GUIDE_REPLACEMENT"
+
+
+def guide_continuity_enabled() -> bool:
+    return os.environ.get(GUIDE_CONTINUITY_SWITCH, "off").strip().lower() in ("on", "1", "true")
+
+
+def guide_replacement_enabled() -> bool:
+    return os.environ.get(GUIDE_REPLACEMENT_SWITCH, "off").strip().lower() in ("on", "1", "true")
 
 
 def file_sha256(path: Path) -> str:
@@ -257,7 +282,19 @@ def run_match(
     torso_lock_gap_restore: bool = TORSO_LOCK_GAP_RESTORE,
     concurrent_passes: bool = False,
     pass_devices: list[int] | None = None,
+    gap_candidates: bool | None = None,
+    selector_rules: frozenset[str] | None = None,
+    guide_continuity: bool | None = None,
+    guide_replacement: bool | None = None,
 ) -> dict:
+    if guide_continuity is None:
+        guide_continuity = guide_continuity_enabled()
+    if guide_replacement is None:
+        guide_replacement = guide_replacement_enabled()
+    if gap_candidates is None:
+        gap_candidates = ball_gap_candidates.enabled()
+    if selector_rules is None:
+        selector_rules = ball_selector_locks.enabled_rules()
     # Fail before any detector work: both options only exist inside the motion-tracker
     # composition, and the extension reads the ownership artifact the tracker writes.
     if anchor_extension and not primary_ball_ownership:
@@ -547,100 +584,27 @@ def run_match(
         str(match_out / filename) for filename, _ in [*full_candidates, *crop_candidates]
     ]
     restored_rows = None
+    selector_report = None
     if motion_tracker:
-        # Crop-first composition: the native-crop decode, not the full-frame one, is the lock
-        # stream the IMM follows. Measured on the ball cohort with the fine-tuned crop weights:
-        # development 35/38/46 -> 37/45/48 and sealed transfer 37/44/47 -> 41/47/47, with the
-        # 10 missing development estimates going to 0. With the *production* crop checkpoints
-        # the same composition collapses to 22/26/35 and 21/27/30, so the two changes only work
-        # together; --full-frame-lock-stream restores the old lock.
-        lock_stream = (
-            "ball_track_joint_native1080_branched_crop_integrity_v2.csv"
-            if crop_lock_stream
-            else "ball_track_joint_native1080_integrity_v1.csv"
-        )
-        stream_root = match_out
-        torso_boxes = None
-        if torso_lock:
-            # Filter every stream on the pooled torso mask, then re-decode the lock from the
-            # filtered streams, so the lock the IMM follows is not the shirt either.
-            torso_boxes = resolve_player_boxes(match_out, sided=True)
-            stream_root = match_out / TORSO_LOCK_INPUTS_NAME
-            started = time.monotonic()
-            filter_candidate_streams(
+        lock_stream, stream_root, motion_candidates, restored_rows, selector_report = (
+            compose_motion_track(
                 match_out,
-                [filename for filename, _ in [*full_candidates, *crop_candidates]],
-                torso_boxes,
-                stream_root,
-                keep_joined=torso_lock_keep_joined,
-            )
-            elapsed["torso_lock_filter"] = time.monotonic() - started
-            elapsed["torso_lock_relock"] = decode(
-                stream_root,
                 fps,
-                "integrity",
-                crop_candidates if crop_lock_stream else full_candidates,
-                lock_stream,
+                full_candidates,
+                crop_candidates,
+                elapsed,
+                crop_first=crop_first,
+                crop_lock_stream=crop_lock_stream,
+                primary_ball_ownership=primary_ball_ownership,
+                guide_sequence_association=guide_sequence_association,
+                torso_lock=torso_lock,
+                torso_lock_keep_joined=torso_lock_keep_joined,
+                torso_lock_gap_restore=torso_lock_gap_restore,
+                selector_rules=selector_rules,
+                guide_continuity=guide_continuity,
+                guide_replacement=guide_replacement,
             )
-        motion_candidates = [
-            (lock_stream, "coarse_lock"),
-            *full_candidates,
-            *crop_candidates,
-        ]
-
-        def motion_command_for(root: Path, output: Path, proposals: Path, torso: bool):
-            command = module_command("ball_motion_tracker")
-            for filename, source in motion_candidates:
-                command.extend(["--candidates", str(root / filename), "--source", source])
-            command.extend(
-                [
-                    "--output",
-                    str(output),
-                    "--event-proposals",
-                    str(proposals),
-                    "--fps",
-                    str(fps),
-                    "--court-homographies",
-                    str(match_out / "court_H_per_frame_v1.npz"),
-                    "--camera-projections",
-                    str(match_out / "camera_P_per_frame_v1.npz"),
-                ]
-            )
-            if crop_first:
-                command.append("--crop-first")
-                if crop_lock_stream:
-                    command.append("--lock-is-crop")
-            if primary_ball_ownership:
-                command.append("--primary-ball-ownership")
-            if guide_sequence_association:
-                command.append("--guide-sequence-association")
-            if torso and torso_boxes is not None:
-                command.extend(["--torso-lock-boxes", str(torso_boxes)])
-                if torso_lock_keep_joined:
-                    command.append("--torso-lock-keep-joined")
-            return command
-
-        consumed_track = match_out / "ball_track_joint_native1080_arc_augmented_v2.csv"
-        motion_command = motion_command_for(
-            stream_root, consumed_track, match_out / "ball_motion_event_proposals_v1.json", True
         )
-        elapsed["motion_tracker"] = run(motion_command)
-        if torso_boxes is not None and torso_lock_gap_restore:
-            # The same tracker on the unfiltered pool; its rows fill only the torso-lock
-            # track's bracketed gaps (torso_lock.restore_lock_gaps). The pre-restore track
-            # is kept next to the consumed one.
-            unfiltered = match_out / TORSO_LOCK_INPUTS_NAME / TORSO_UNFILTERED_TRACK_NAME
-            elapsed["torso_lock_unfiltered_tracker"] = run(
-                motion_command_for(
-                    match_out,
-                    unfiltered,
-                    unfiltered.with_name("ball_motion_event_proposals_unfiltered_v1.json"),
-                    False,
-                )
-            )
-            restored_rows = restore_torso_lock_gaps(
-                consumed_track, match_out / TORSO_PRE_RESTORE_NAME, unfiltered, torso_boxes
-            )
         if anchor_extension:
             # Source-only anchor extension (cv.pipeline.ball_anchor_extension) over the same
             # explicit candidate arms. The pre-extension consumed track is preserved and the
@@ -680,6 +644,15 @@ def run_match(
                 if crop_lock_stream:
                     extension_command.append("--lock-is-crop")
             elapsed["anchor_extension"] = run(extension_command)
+        gap_report = None
+        if gap_candidates:
+            # Default off (TENNIS_BALL_GAP_CANDIDATES=on; ball-r2 lane): frames with no
+            # measured row adopt an agreeing real candidate; measured rows never move.
+            started = time.monotonic()
+            gap_report = ball_gap_candidates.apply_in_place(
+                match_out, match_out, ball_gap_candidates.GapCandidateConfig()
+            )
+            elapsed["gap_candidates"] = time.monotonic() - started
     else:
         detour_command = [
             *module_command("ball_track_detour_repair"),
@@ -762,11 +735,32 @@ def run_match(
         "primary_ball_ownership": primary_ball_ownership,
         "anchor_extension": anchor_extension,
         "guide_sequence_association": guide_sequence_association,
+        **({"guide_detour_continuity": True} if motion_tracker and guide_continuity else {}),
+        **(
+            {"guide_detour_replacement": True}
+            if motion_tracker and guide_replacement and not guide_continuity
+            else {}
+        ),
         "torso_lock": torso_lock,
         **({"torso_lock_keep_joined": True} if torso_lock and torso_lock_keep_joined else {}),
         **(
             {"torso_lock_gap_restore": True, "torso_lock_restored_rows": restored_rows}
             if restored_rows is not None
+            else {}
+        ),
+        **({"gap_candidates": gap_report} if motion_tracker and gap_candidates else {}),
+        **(
+            {
+                "selector_locks": {
+                    "rules": sorted(selector_rules),
+                    "chains": len(selector_report["chains"]),
+                    "dropped_rows": selector_report["dropped_rows"],
+                    "rows_removed_after_restore": selector_report.get(
+                        "rows_removed_after_restore", 0
+                    ),
+                }
+            }
+            if motion_tracker and selector_rules
             else {}
         ),
         "concurrent_passes": concurrent_passes,
@@ -775,6 +769,166 @@ def run_match(
         "elapsed_seconds": elapsed,
         "total_elapsed_seconds": sum(elapsed.values()),
     }
+
+
+def compose_motion_track(
+    match_out: Path,
+    fps: float,
+    full_candidates: list[tuple[str, str]],
+    crop_candidates: list[tuple[str, str]],
+    elapsed: dict,
+    *,
+    crop_first: bool = False,
+    crop_lock_stream: bool = True,
+    primary_ball_ownership: bool = False,
+    guide_sequence_association: bool = False,
+    torso_lock: bool = TORSO_LOCK_BALL_TRACK,
+    torso_lock_keep_joined: bool = TORSO_LOCK_KEEP_JOINED,
+    torso_lock_gap_restore: bool = TORSO_LOCK_GAP_RESTORE,
+    selector_rules: frozenset[str] = frozenset(),
+    guide_continuity: bool = False,
+    guide_replacement: bool = False,
+) -> tuple[str, Path, list[tuple[str, str]], int | None, dict | None]:
+    """The motion-tracker part of ``run_match`` over existing candidate streams.
+
+    Writes the consumed track and its proposals into ``match_out`` and returns the lock
+    stream name, the stream root the tracker read, its candidate list, the torso-lock rows
+    restored (None without gap restore) and the selector-lock report (None when off).
+    Separated so a CPU replay over published streams runs the same composition.
+    """
+    restored_rows = None
+    selector_report = None
+    # Crop-first composition: the native-crop decode, not the full-frame one, is the lock
+    # stream the IMM follows. Measured on the ball cohort with the fine-tuned crop weights:
+    # development 35/38/46 -> 37/45/48 and sealed transfer 37/44/47 -> 41/47/47, with the
+    # 10 missing development estimates going to 0. With the *production* crop checkpoints
+    # the same composition collapses to 22/26/35 and 21/27/30, so the two changes only work
+    # together; --full-frame-lock-stream restores the old lock.
+    lock_stream = (
+        "ball_track_joint_native1080_branched_crop_integrity_v2.csv"
+        if crop_lock_stream
+        else "ball_track_joint_native1080_integrity_v1.csv"
+    )
+    stream_root = match_out
+    torso_boxes = None
+    if torso_lock:
+        # Filter every stream on the pooled torso mask, then re-decode the lock from the
+        # filtered streams, so the lock the IMM follows is not the shirt either.
+        torso_boxes = resolve_player_boxes(match_out, sided=True)
+        stream_root = match_out / TORSO_LOCK_INPUTS_NAME
+        started = time.monotonic()
+        filter_candidate_streams(
+            match_out,
+            [filename for filename, _ in [*full_candidates, *crop_candidates]],
+            torso_boxes,
+            stream_root,
+            keep_joined=torso_lock_keep_joined,
+        )
+        elapsed["torso_lock_filter"] = time.monotonic() - started
+    if selector_rules:
+        # Default off (TENNIS_BALL_SELECTOR_LOCKS): drop shoe and static-object chains from
+        # the (torso-filtered) streams before the lock is re-decoded (ball_selector_locks).
+        started = time.monotonic()
+        selector_root = match_out / SELECTOR_LOCK_INPUTS_NAME
+        selector_report = ball_selector_locks.filter_candidate_streams(
+            stream_root,
+            [filename for filename, _ in [*full_candidates, *crop_candidates]],
+            resolve_player_boxes(match_out, sided=True),
+            selector_root,
+            fps=fps,
+            rules=frozenset(selector_rules),
+            homographies_path=match_out / "court_H_per_frame_v1.npz",
+        )
+        stream_root = selector_root
+        (selector_root / SELECTOR_LOCK_REPORT_NAME).write_text(
+            json.dumps(selector_report, indent=1)
+        )
+        elapsed["selector_lock_filter"] = time.monotonic() - started
+    if stream_root != match_out:
+        elapsed["torso_lock_relock" if torso_lock else "selector_relock"] = decode(
+            stream_root,
+            fps,
+            "integrity",
+            crop_candidates if crop_lock_stream else full_candidates,
+            lock_stream,
+        )
+    motion_candidates = [
+        (lock_stream, "coarse_lock"),
+        *full_candidates,
+        *crop_candidates,
+    ]
+
+    def motion_command_for(root: Path, output: Path, proposals: Path, torso: bool):
+        command = module_command("ball_motion_tracker")
+        for filename, source in motion_candidates:
+            command.extend(["--candidates", str(root / filename), "--source", source])
+        command.extend(
+            [
+                "--output",
+                str(output),
+                "--event-proposals",
+                str(proposals),
+                "--fps",
+                str(fps),
+                "--court-homographies",
+                str(match_out / "court_H_per_frame_v1.npz"),
+                "--camera-projections",
+                str(match_out / "camera_P_per_frame_v1.npz"),
+            ]
+        )
+        if crop_first:
+            command.append("--crop-first")
+            if crop_lock_stream:
+                command.append("--lock-is-crop")
+        if primary_ball_ownership:
+            command.append("--primary-ball-ownership")
+        if guide_sequence_association:
+            command.append("--guide-sequence-association")
+        if guide_continuity or guide_replacement:
+            boxes = torso_boxes or resolve_player_boxes(match_out, sided=True)
+            command.extend(
+                [
+                    "--guide-detour-continuity"
+                    if guide_continuity
+                    else "--guide-detour-replacement",
+                    "--continuity-boxes",
+                    str(boxes),
+                ]
+            )
+        if torso and torso_boxes is not None:
+            command.extend(["--torso-lock-boxes", str(torso_boxes)])
+            if torso_lock_keep_joined:
+                command.append("--torso-lock-keep-joined")
+        return command
+
+    consumed_track = match_out / "ball_track_joint_native1080_arc_augmented_v2.csv"
+    motion_command = motion_command_for(
+        stream_root, consumed_track, match_out / "ball_motion_event_proposals_v1.json", True
+    )
+    elapsed["motion_tracker"] = run(motion_command)
+    if torso_boxes is not None and torso_lock_gap_restore:
+        # The same tracker on the unfiltered pool; its rows fill only the torso-lock
+        # track's bracketed gaps (torso_lock.restore_lock_gaps). The pre-restore track
+        # is kept next to the consumed one.
+        unfiltered = match_out / TORSO_LOCK_INPUTS_NAME / TORSO_UNFILTERED_TRACK_NAME
+        elapsed["torso_lock_unfiltered_tracker"] = run(
+            motion_command_for(
+                match_out,
+                unfiltered,
+                unfiltered.with_name("ball_motion_event_proposals_unfiltered_v1.json"),
+                False,
+            )
+        )
+        restored_rows = restore_torso_lock_gaps(
+            consumed_track, match_out / TORSO_PRE_RESTORE_NAME, unfiltered, torso_boxes
+        )
+    if selector_report is not None:
+        # The gap restore reads a tracker run on the unfiltered pool, which can follow the
+        # shoe the selector removed; such rows are taken out again.
+        selector_report["rows_removed_after_restore"] = ball_selector_locks.drop_rows_on_chains(
+            consumed_track, selector_report
+        )
+    return lock_stream, stream_root, motion_candidates, restored_rows, selector_report
 
 
 def restore_torso_lock_gaps(

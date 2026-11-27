@@ -93,12 +93,13 @@ reliability flag, the vertical scale and an active-play flag. Read it with
 with sha256, model, settings, counts, timing). The 3D viewer's documents carry the same
 skeletons as compact per-frame layers (`cv/pipeline/player_pose_portal.py`).
 
-## Released dataset (proposed)
+## Released dataset
 
-The public dataset will contain processed outputs only: per match the metadata (tour,
-tournament, round, surface, players, score), per point the ledger row and scoreboard reading, the
-automatic events with times, each validated flight's fitted 3D path, bounces and net hits
-(best-effort flights clearly marked as such), the point-end call, player identities, the fitted
-3D player skeletons, and provenance (code commit, bounce law, model identities). It will not
-contain video, frames, or local file paths. The release format and its exporter are not part of
-this repository yet; this page will be updated with the released schema.
+The OpenHawk dataset ([HF-DATASET-LINK]) holds processed outputs of both production runs and
+nothing else: per match the metadata (tour, year, tournament, round, surface, players, score),
+the source frame rate and size, counts and tiers, and the code commit; per serve attempt the
+ledger row and scoreboard reading, the point-end call and ending, the fitted states of its fit
+documents and its strict complete-point verdicts; per flight its tier, endpoints, bounces and
+sampled 3D path (best-effort flights marked as such); the fitted contacts and bounces with
+times; and the fitted 3D skeletons of both players. It contains no video, frames, crops or
+images, and no local paths. The dataset card describes every table and column.

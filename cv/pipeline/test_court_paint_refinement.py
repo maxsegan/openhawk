@@ -250,6 +250,52 @@ def test_component_jobs_reuse_the_source_paint_refit(tmp_path, monkeypatch):
     assert stage._paint_cache_dir(tmp_path / "other/cases/key") is None
 
 
+@pytest.mark.parametrize("base", ["TENNIS_DATA_ROOT", "repository", None])
+def test_paint_reads_bound_native_picture_from_another_working_directory(
+    tmp_path, monkeypatch, base
+):
+    from copy import deepcopy
+
+    from cv.pipeline import s6_labeled_stage as stage
+
+    root = tmp_path / "pictures"
+    root.mkdir()
+    image = np.full((10, 12, 3), 73, dtype=np.uint8)
+    path = root / "native.png"
+    assert cv2.imwrite(str(path), image)
+    monkeypatch.setattr(stage.paths, "data_root", lambda: root)
+    monkeypatch.setattr(stage.paths, "REPO_ROOT", root)
+    monkeypatch.chdir(tmp_path)
+    record = {"path": str(path)} if base is None else {"path": "native.png", "path_base": base}
+    labels = {"source_pack": {"images": [{"frame": 5, "source": record}]}}
+    original = deepcopy(labels)
+
+    def read_actual_picture(cameras, *, mode, frame_paths):
+        assert frame_paths == {5: str(path)}
+        assert np.array_equal(cv2.imread(frame_paths[5]), image)
+        return cameras, {"unread_frames": 0}
+
+    monkeypatch.setattr(cpr, "refine_camera_document", read_actual_picture)
+    _, receipt = stage._paint_cameras({}, labels, "on", None)
+    assert receipt["unread_frames"] == 0
+    assert labels == original  # Coordinates/identity/receipt bytes are not rewritten.
+
+
+def test_native_picture_unknown_path_base_is_not_treated_as_cwd_relative():
+    from cv.pipeline import s6_labeled_stage as stage
+
+    with pytest.raises(ValueError, match="require repository or TENNIS_DATA_ROOT"):
+        stage._frame_paths(
+            {
+                "source_pack": {
+                    "images": [
+                        {"frame": 1, "source": {"path": "native.png", "path_base": "unknown"}}
+                    ]
+                }
+            }
+        )
+
+
 def test_shared_paint_cache_serves_other_sources_of_the_match(tmp_path, monkeypatch):
     from cv.pipeline import s6_labeled_stage as stage
 
@@ -296,3 +342,34 @@ def test_vectorised_search_equals_the_reference_loop(monkeypatch):
         results[mode] = cpr.refine_projection(image, wrong)
     assert np.array_equal(results["loop"][0], results["vectorised"][0])
     assert results["loop"][1] == results["vectorised"][1]
+
+
+def _shifted(projection: np.ndarray, pixels: float) -> np.ndarray:
+    """The same camera drawn ``pixels`` lower in the picture."""
+    move = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, pixels], [0.0, 0.0, 1.0]])
+    return move @ projection
+
+
+def test_verify_shift_keeps_a_camera_a_few_pixels_off_and_still_holds_one_band_off(
+    monkeypatch,
+):
+    truth = _projection(TRUE_CORNERS)
+    gray = cv2.cvtColor(_painted_frame(truth), cv2.COLOR_BGR2GRAY)
+    near = _shifted(truth, 5.0)
+    assert cpr.frame_on_paint(gray, near) is False
+    assert cpr.frame_on_paint(gray, near, 6) is True
+    assert cpr.frame_on_paint(gray, _one_band_off(), 8) is False
+    monkeypatch.delenv(cpr.VERIFY_SHIFT_ENV, raising=False)
+    assert cpr.verify_shift() == 0
+    monkeypatch.setenv(cpr.VERIFY_SHIFT_ENV, "5")
+    with pytest.raises(ValueError):
+        cpr.verify_shift()
+    images = {10: _painted_frame(truth)}
+    document = {
+        "schema": "test",
+        "cameras": [{"frame": 10, "P": truth.tolist(), "supported": True}],
+    }
+    _, receipt = cpr.refine_camera_document(document, images, mode="abstain", verify_shift_px=6)
+    assert receipt["abstained_frames"] == 0 and receipt["verify_shift_px"] == 6
+    _, receipt = cpr.refine_camera_document(document, images, mode="abstain")
+    assert "verify_shift_px" not in receipt

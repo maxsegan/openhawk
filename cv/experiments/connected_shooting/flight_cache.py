@@ -37,8 +37,13 @@ class FlightCache:
 
     def simulate(self, index, simulator, *args, **kwargs):
         from cv.experiments.connected_shooting import passive_bounce
+        from cv.pipeline import s6_rifle_spin
 
-        key = passive_bounce.cache_prefix() + (simulator, freeze(args), freeze(kwargs))
+        key = (
+            passive_bounce.cache_prefix()
+            + s6_rifle_spin.cache_token()
+            + (simulator, freeze(args), freeze(kwargs))
+        )
         rows = self.rows.setdefault(index, OrderedDict())
         if key in rows:
             self.hits += 1

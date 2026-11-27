@@ -7,7 +7,9 @@ Steps, each resumable from its own marker under ``OUT/steps`` (rerun the same co
 
 1. ``upstream``: ``broadcast_runner`` with the production upstream profile (camera,
    torso-lock ball track, players, court-anchor play camera, events, automatic point
-   ledger into attempts), stopped before reconstruction.
+   ledger into attempts), stopped before reconstruction. With ``TENNIS_POST_END_TAIL_S=<s>``
+   (default off) also the ball track of ``s`` seconds past every attempt window, saved under
+   ``OUT/post_end_tail`` and read by no later step (``cv.pipeline.post_end_tail``).
 2. ``fit``: broadcast_runner's shared S6 backend on the production composed policy
    (``product_s6_policy.json`` + ``PIPELINE_COMPONENT_POLICY``), component policy through
    the shared attempt executor.
@@ -52,8 +54,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import threading
@@ -62,19 +66,36 @@ from pathlib import Path
 
 from cv.pipeline import (
     best_effort_tier,
+    bounce_consensus,
+    camera_fallback_hold,
+    catastrophic_catcher,
+    complete_point_strict,
     failure_index,
     ffmpeg_pin,
     fit_only_bounce_rules,
+    flight_support,
     flight_validation,
     gpu_lease,
     missed_play,
     nvdec_video,
+    origin_guards,
+    point_end_guard,
     point_end_tag,
+    point_ending,
     pose_gpu,
+    portal_documents,
+    post_end_tail,
     post_fit_checks,
     product_outcomes,
     provenance,
+    s6_component_stitch,
+    s6_terminal_waiver,
+    s6_emitted_states,
+    source_resolution,
     switch_fallbacks,
+    terminal_evidence,
+    terminal_post_read,
+    wrong_accept_risk,
 )
 from physics import bounce_reference
 
@@ -94,6 +115,53 @@ EVENT_MODEL = (
 )
 EVENT_MARGINAL_THRESHOLD = 0.9907168846560898
 SERVE_PRIOR = DATA / "processed/serve_prior/serve_location_prior_v1.json"
+#: Default-off event checkpoint variants, ``TENNIS_EVENT_CHECKPOINT_VARIANT=<name>`` (unset or
+#: ``off``: production's ``EVENT_MODEL`` at the shipped consumer floor). A variant swaps the event
+#: checkpoint (same decoder, crops and producer threshold) and names its own consumer operating
+#: point in ``s6_event_operating_point.FPS_BAND_FLOORS``, calibrated for that checkpoint.
+#: ``t2_far_v1``: the TC60-ADD treatment run s20261102 (events-tarm-20261102,
+#: cv/experiments/events_tarm/REPORT.md); zero added runtime.
+EVENT_CHECKPOINT_VARIANTS: dict[str, dict] = {
+    "t2_far_v1": {
+        "checkpoint": DATA
+        / "processed/s5-far-court-training-20261031/training/treatment_s20261102"
+        / "event_video_model.pt",
+        "sha256": "ae357c4bbf0da33092a0a77a8fd8c72e69fa4ed45b00ac854223384f71a783cb",
+        "operating_point": "t2_far_events_v1",
+    },
+    #: ``t2_far_l2_v1``: the same checkpoint at its L2-only floors (events-t2l-20261103,
+    #: cv/experiments/events_t2l/PREREG.md); a candidate only if that lane's bars pass.
+    "t2_far_l2_v1": {
+        "checkpoint": DATA
+        / "processed/s5-far-court-training-20261031/training/treatment_s20261102"
+        / "event_video_model.pt",
+        "sha256": "ae357c4bbf0da33092a0a77a8fd8c72e69fa4ed45b00ac854223384f71a783cb",
+        "operating_point": "t2_far_events_l2_v1",
+    },
+}
+
+
+def event_checkpoint_variant(verify: bool = True) -> dict | None:
+    """The declared event checkpoint variant (``None`` when off), checkpoint sha256 checked
+    unless ``verify`` is False (a rerun names the path before copying it into its data root)."""
+    name = os.environ.get("TENNIS_EVENT_CHECKPOINT_VARIANT", "off") or "off"
+    if name == "off":
+        return None
+    if name not in EVENT_CHECKPOINT_VARIANTS:
+        raise ValueError(
+            f"TENNIS_EVENT_CHECKPOINT_VARIANT must be off or one of {sorted(EVENT_CHECKPOINT_VARIANTS)}"
+        )
+    variant = EVENT_CHECKPOINT_VARIANTS[name]
+    if verify and provenance.file_sha256(variant["checkpoint"]) != variant["sha256"]:
+        raise ValueError(f"event checkpoint variant {name}: checkpoint sha256 changed")
+    return {"name": name, **variant}
+
+
+def event_model_path(verify: bool = True) -> Path:
+    variant = event_checkpoint_variant(verify)
+    return EVENT_MODEL if variant is None else Path(variant["checkpoint"])
+
+
 #: Scoreboard reader for the point ledger (``score_vlm``); served locally only for phase A.
 SCORE_VLM = "Qwen/Qwen3.8-27B-FP8"
 SCORE_VLM_WEIGHTS = "models/vlm_frontier/Qwen3.8-27B-FP8"
@@ -151,6 +219,25 @@ def write_policy(out: Path) -> Path:
     from cv.pipeline.s6_labeled_stage import pipeline_policy
 
     policy = pipeline_policy(dict(_load(POLICY_FILE)["policy"]))
+    # TENNIS_S6_PASSIVE_BOUNCE: the 3D Coulomb bounce (sidespin deflects the bounce) for an
+    # experiment arm; unset keeps the policy file's value (off). The GPU fit refuses it, so
+    # attempts fall back to the CPU fit when it is on.
+    passive = os.environ.get("TENNIS_S6_PASSIVE_BOUNCE")
+    if passive:
+        if passive not in ("off", "coupled_slip", "lateral_kick"):
+            raise ValueError("TENNIS_S6_PASSIVE_BOUNCE must be off, coupled_slip or lateral_kick")
+        policy["passive_bounce_response"] = passive
+    # TENNIS_S6_TERMINAL_LATENT_GROUNDS: a run script pins the terminal latent grounds component
+    # (cv/experiments/s6_terminal_recovery/REPORT.md) explicitly; unset keeps the code default.
+    latent = os.environ.get("TENNIS_S6_TERMINAL_LATENT_GROUNDS")
+    if latent:
+        if latent not in ("off", "on"):
+            raise ValueError("TENNIS_S6_TERMINAL_LATENT_GROUNDS must be off or on")
+        policy["terminal_latent_grounds"] = latent
+    # TENNIS_EVENT_CHECKPOINT_VARIANT: the variant's own consumer floor (its checkpoint's scale).
+    variant = event_checkpoint_variant()
+    if variant is not None:
+        policy["automatic_event_operating_point"] = variant["operating_point"]
     policy["serve_location_prior"] = provenance.file_record(SERVE_PRIOR)
     path = out / "s6_policy.json"
     _save(path, policy)
@@ -158,6 +245,23 @@ def write_policy(out: Path) -> Path:
 
 
 def upstream_command(args, python: str = sys.executable) -> list[str]:
+    candidate = getattr(args, "event_detector_v3_model", None)
+    threshold = getattr(args, "event_detector_v3_threshold", None)
+    if (candidate is None) != (threshold is None):
+        raise ValueError(
+            "--event-detector-v3-model and --event-detector-v3-threshold are required together"
+        )
+    event_model, event_threshold = event_model_path(), EVENT_MARGINAL_THRESHOLD
+    if candidate is not None:
+        if not math.isfinite(threshold) or not 0 < threshold <= 1:
+            raise ValueError("event detector v3 threshold must be finite and in (0, 1]")
+        candidate = Path(candidate).resolve()
+        sidecar = _load(candidate.with_suffix(candidate.suffix + ".json"))
+        if sidecar.get("schema") != "event_detector_v3_runtime_export_v1":
+            raise ValueError("event detector v3 requires a compatible runtime export sidecar")
+        if sidecar.get("checkpoint_sha256") != provenance.file_sha256(candidate):
+            raise ValueError("event detector v3 checkpoint differs from its export sidecar")
+        event_model, event_threshold = candidate, threshold
     return [
         python,
         "-m",
@@ -175,14 +279,15 @@ def upstream_command(args, python: str = sys.executable) -> list[str]:
         "--deciding-tiebreak-target",
         str(args.deciding_tiebreak_target),
         "--event-model",
-        str(EVENT_MODEL),
+        str(event_model),
         "--event-marginal-threshold",
-        repr(EVENT_MARGINAL_THRESHOLD),
+        repr(event_threshold),
         "--device",
         "0",
         *UPSTREAM_PROFILE,
         *(["--concurrent-tracking"] if getattr(args, "concurrent_tracking", False) else []),
         *(["--long-shot-view-windows"] if getattr(args, "long_shot_view_windows", False) else []),
+        *(["--event-spotter-union"] if getattr(args, "event_spotter_union", False) else []),
         *(
             ["--scoreboard-map-agreement"]
             if getattr(args, "scoreboard_map_agreement", False)
@@ -195,15 +300,42 @@ def upstream_command(args, python: str = sys.executable) -> list[str]:
     ]
 
 
+#: ``on``: steps also record ``gpu_card_seconds``, the card time their processes had kernels
+#: running (NVML per-process SM samples, like ``nvidia-smi pmon``'s "sm" column). Occupancy
+#: (``gpu_seconds``) counts a process holding a CUDA context through CPU work as GPU time; card
+#: time is what stages actually take from a shared, time-sliced card (efficiency-r2 lane:
+#: racket path 450 occupied vs 19 card seconds on one match). Measurement only; default off.
+GPU_METER_CARD_ENV = "TENNIS_GPU_METER_CARD"
+
+
+def card_seconds_from_samples(samples, ours: set[int], interval: float) -> float:
+    """Card seconds of ``ours`` over one sampling interval from NVML process samples.
+
+    ``samples`` are (pid, sm_percent) rows; a pid's mean SM share over the interval, summed
+    over our pids, times the interval (pmon's per-process "sm" integrated over time)."""
+    by_pid: dict[int, list[float]] = {}
+    for pid, sm in samples:
+        if pid in ours:
+            by_pid.setdefault(pid, []).append(float(sm))
+    share = sum(sum(v) / len(v) for v in by_pid.values()) / 100.0
+    return min(share, 1.0) * interval
+
+
 class GpuMeter:
     """GPU-occupied seconds of this process tree, sampled from nvidia-smi.
 
     A GPU counts for a sample interval when one of our descendants holds a compute
     context on it. That is occupancy, not utilisation: it is what the step reserves.
+    With ``TENNIS_GPU_METER_CARD=on`` it also integrates the card time our processes had
+    kernels running (:func:`card_seconds_from_samples`).
     """
 
     def __init__(self, interval: float = 5.0) -> None:
         self.interval = interval
+        self.card = os.environ.get(GPU_METER_CARD_ENV, "off") == "on"
+        self.card_seconds: dict[str, float] = {}
+        self._card_handles: dict | None = None
+        self._card_last: dict[str, int] = {}
         self.seconds: dict[str, float] = {}
         #: Device utilisation (percent x seconds) while we held it; includes any other
         #: tenant of the same GPU, so it is an upper bound on ours.
@@ -272,12 +404,44 @@ class GpuMeter:
                 parts = [part.strip() for part in line.split(",")]
                 if len(parts) == 2 and parts[1].isdigit():
                     load[parts[0]] = float(parts[1])
+            if self.card and busy:
+                self._sample_card(set(busy), ours)
             for gpu, memory in busy.items():
                 self.seconds[gpu] = self.seconds.get(gpu, 0.0) + self.interval
                 self.utilisation[gpu] = (
                     self.utilisation.get(gpu, 0.0) + load.get(gpu, 0.0) * self.interval
                 )
                 self.peak_mib[gpu] = max(self.peak_mib.get(gpu, 0.0), memory)
+
+    def _sample_card(self, uuids: set[str], ours: set[int]) -> None:
+        """Add this interval's card seconds of our processes on each card we occupy."""
+        try:
+            import pynvml
+
+            if self._card_handles is None:
+                pynvml.nvmlInit()
+                self._card_handles = {}
+                for index in range(pynvml.nvmlDeviceGetCount()):
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                    uuid = pynvml.nvmlDeviceGetUUID(handle)
+                    self._card_handles[uuid if isinstance(uuid, str) else uuid.decode()] = handle
+            now = int(time.time() * 1e6)
+            for uuid in uuids:
+                handle = self._card_handles.get(uuid)
+                if handle is None:
+                    continue
+                since = self._card_last.get(uuid, now - int(self.interval * 1e6))
+                try:
+                    rows = pynvml.nvmlDeviceGetProcessUtilization(handle, since)
+                except pynvml.NVMLError:
+                    rows = []  # no sample in the interval (not found) or unsupported
+                self._card_last[uuid] = now
+                seconds = card_seconds_from_samples(
+                    [(row.pid, row.smUtil) for row in rows], ours, self.interval
+                )
+                self.card_seconds[uuid] = self.card_seconds.get(uuid, 0.0) + seconds
+        except Exception:  # noqa: BLE001 - measurement must never fail a step
+            self.card = False
 
     def __enter__(self):
         self._thread.start()
@@ -286,6 +450,10 @@ class GpuMeter:
     def __exit__(self, *exc) -> None:
         self._stop.set()
         self._thread.join(timeout=60)
+
+    @property
+    def card_total(self) -> float:
+        return round(sum(self.card_seconds.values()), 1)
 
     @property
     def total(self) -> float:
@@ -322,6 +490,9 @@ def metered(step: str, out: Path, body) -> dict:
         if _load(marker).get("status") == "running" and owner and owner != os.getpid():
             if _runner_alive(owner):
                 raise RuntimeError(f"step {step} is already running in pid {owner}")
+    # Every attempt of the step (the queue runs 1 + --retries): the marker used to keep only
+    # the last one, so a failed-then-successful step under-reported its cost.
+    attempts = previous_attempts(_load(marker) if marker.is_file() else None)
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     self_before = resource.getrusage(resource.RUSAGE_SELF)
     started = time.time()
@@ -335,12 +506,26 @@ def metered(step: str, out: Path, body) -> dict:
             "started": started,
             "pid": os.getpid(),
             "switches": switches,
+            **({"attempts": attempts} if attempts else {}),
         },
     )
-    with GpuMeter() as meter, step_fallback_log(step, out) as fallbacks:
+    with (
+        GpuMeter() as meter,
+        step_fallback_log(step, out) as fallbacks,
+        fit_server_meter(step, out) as fit_server,
+    ):
         try:
             detail = body()
+            fit_record = fit_server()
         except BaseException as error:
+            error_text = f"{type(error).__name__}: {error}"[:2000]
+            server_now = fit_server()
+            failed_attempts = attempts + [
+                attempt_record(
+                    started, before, self_before, meter.total, "failed", error_text[:400]
+                )
+                | {k: server_now[k] for k in SERVER_KEYS if k in server_now}
+            ]
             _save(
                 marker,
                 {
@@ -348,9 +533,15 @@ def metered(step: str, out: Path, body) -> dict:
                     "status": "failed",
                     "started": started,
                     "wall_seconds": round(time.time() - started, 1),
-                    "error": f"{type(error).__name__}: {error}"[:2000],
+                    "gpu_seconds": meter.total,
+                    **fit_server(),
+                    "error": error_text,
                     "fallbacks": fallbacks(),
                     "switches": switches,
+                    "attempts": failed_attempts,
+                    "attempts_total": attempts_total(
+                        failed_attempts, step_server_totals(out, step)
+                    ),
                 },
             )
             raise
@@ -370,8 +561,19 @@ def metered(step: str, out: Path, body) -> dict:
         ),
         "gpu_seconds": meter.total,
         "gpu_seconds_by_device": meter.seconds,
+        **(
+            {
+                "gpu_card_seconds": meter.card_total,
+                "gpu_card_seconds_by_device": {
+                    k: round(v, 1) for k, v in meter.card_seconds.items()
+                },
+            }
+            if os.environ.get(GPU_METER_CARD_ENV, "off") == "on"
+            else {}
+        ),
         "gpu_utilisation_percent_by_device": meter.mean_utilisation,
         "gpu_peak_mib_by_device": meter.peak_mib,
+        **fit_record,
         "detail": detail or {},
         "ffmpeg": ffmpeg_pin.identity(),
         "fallbacks": fallbacks(),
@@ -380,8 +582,142 @@ def metered(step: str, out: Path, body) -> dict:
         # value over the steps is the match's local disk high-water (RECEIPT.json).
         "disk_bytes_after": _disk_bytes(out),
     }
+    done_attempts = attempts + [
+        {
+            "started": started,
+            "ended": round(started + record["wall_seconds"], 1),
+            "status": "done",
+            **{k: record[k] for k in ("wall_seconds", "cpu_seconds", "gpu_seconds")},
+            **{k: record[k] for k in SERVER_KEYS if k in record},
+        }
+    ]
+    record["attempts"] = done_attempts
+    record["attempts_total"] = attempts_total(done_attempts, step_server_totals(out, step))
     _save(marker, record)
     return record
+
+
+def attempt_record(started, before, self_before, gpu_seconds, status, error=None) -> dict:
+    """One attempt's wall, CPU (children + self since ``before``) and GPU seconds."""
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    self_after = resource.getrusage(resource.RUSAGE_SELF)
+    ended = time.time()
+    return {
+        "started": started,
+        "ended": round(ended, 1),
+        "status": status,
+        "wall_seconds": round(ended - started, 1),
+        "cpu_seconds": round(
+            (after.ru_utime - before.ru_utime)
+            + (after.ru_stime - before.ru_stime)
+            + (self_after.ru_utime - self_before.ru_utime)
+            + (self_after.ru_stime - self_before.ru_stime),
+            1,
+        ),
+        "gpu_seconds": gpu_seconds,
+        **({"error": error} if error else {}),
+    }
+
+
+def previous_attempts(marker: dict | None) -> list[dict]:
+    """Attempts already made of a step not yet done: the marker's list, or one record built
+    from an older marker (written before attempts were kept); a ``running`` marker left by a
+    runner that died is an ``interrupted`` attempt."""
+    if not marker or marker.get("status") == "done":
+        return []
+    if marker.get("attempts") is not None:
+        kept = list(marker["attempts"])
+        if marker.get("status") == "running":
+            kept.append({"started": marker.get("started"), "status": "interrupted"})
+        return kept
+    if marker.get("status") == "failed":
+        return [
+            {
+                "started": marker.get("started"),
+                "status": "failed",
+                "wall_seconds": marker.get("wall_seconds"),
+                "gpu_seconds": marker.get("gpu_seconds"),
+                # An old failed marker recorded no CPU: unknown, not zero.
+                "cpu_unknown": True,
+                "error": (marker.get("error") or "")[:400],
+            }
+        ]
+    return [{"started": marker.get("started"), "status": "interrupted"}]
+
+
+#: The fit-server meter fields an attempt record carries.
+SERVER_KEYS = ("fit_server_gpu_seconds", "fit_server_requests")
+
+
+def all_attempt_totals(markers) -> dict:
+    """Every attempt of the given step markers: wall, CPU, GPU, fit-server GPU seconds and
+    requests, attempts, interrupted attempts; ``lower_bound`` when any attempt was interrupted,
+    a part is itself a lower bound, or a marker predates per-attempt records. Such a legacy
+    marker counts as one attempt (its own fields) and in ``legacy_markers``: its earlier
+    attempts, if any, were overwritten, so the history is incomplete."""
+    keys = ("wall_seconds", "cpu_seconds", "gpu_seconds", *SERVER_KEYS)
+    totals = dict.fromkeys(keys, 0.0) | {"attempts": 0, "interrupted_attempts": 0}
+    legacy, partial = 0, False
+    for marker in markers:
+        if not marker:
+            continue
+        part = marker.get("attempts_total")
+        if not part:
+            legacy += 1
+            part = {k: marker.get(k) for k in keys} | {"attempts": 1}
+        partial = partial or bool(part.get("lower_bound"))
+        for key in keys:
+            totals[key] += float(part.get(key) or 0)
+        totals["attempts"] += int(part.get("attempts") or 0)
+        totals["interrupted_attempts"] += int(part.get("interrupted_attempts") or 0)
+    out = {k: (round(v, 1) if isinstance(v, float) else v) for k, v in totals.items()}
+    out["fit_server_requests"] = int(totals["fit_server_requests"])
+    if legacy:
+        out["legacy_markers"] = legacy
+    if totals["interrupted_attempts"] or legacy or partial:
+        out["lower_bound"] = True
+    return out
+
+
+def step_server_totals(out: Path, step: str) -> dict:
+    """Fit-server GPU seconds and requests of every attempt of ``step``: its meter log and the
+    ones earlier attempts left (``fit_server_meter`` renames ``fit_server_gpu_<step>.jsonl`` to
+    ``fit_server_gpu_<step>.<mtime>.jsonl`` when a new attempt starts), interrupted ones too."""
+    from cv.experiments.gpu_fit import server
+
+    logs = Path(out) / "logs"
+    files = [logs / f"fit_server_gpu_{step}.jsonl", *logs.glob(f"fit_server_gpu_{step}.*.jsonl")]
+    gpu, requests = 0.0, 0
+    for path in files:
+        if path.is_file():
+            total = server.meter_total(path)
+            gpu += float(total["gpu_seconds"] or 0)
+            requests += int(total["requests"] or 0)
+    return {"fit_server_gpu_seconds": round(gpu, 1), "fit_server_requests": requests}
+
+
+def attempts_total(attempts: list[dict], server: dict | None = None) -> dict:
+    """Wall, CPU, GPU and fit-server seconds over every attempt. An interrupted attempt's own
+    wall/CPU/GPU are unknown (0 here), so the sums are then a lower bound (``lower_bound``);
+    its fit-server share is counted from its rotated meter log (``server``). An attempt rebuilt
+    from an old failed marker has no CPU (``cpu_unknown``), which also makes it a lower bound."""
+    interrupted = sum(a.get("status") == "interrupted" for a in attempts)
+    cpu_unknown = sum(bool(a.get("cpu_unknown")) for a in attempts)
+    if server is None:
+        server = {
+            key: round(sum(float(a.get(key) or 0) for a in attempts), 1) for key in SERVER_KEYS
+        }
+    return {
+        "attempts": len(attempts),
+        **{
+            key: round(sum(float(a.get(key) or 0) for a in attempts), 1)
+            for key in ("wall_seconds", "cpu_seconds", "gpu_seconds")
+        },
+        **server,
+        "interrupted_attempts": interrupted,
+        **({"cpu_unknown_attempts": cpu_unknown} if cpu_unknown else {}),
+        **({"lower_bound": True} if interrupted or cpu_unknown else {}),
+    }
 
 
 def _disk_bytes(out: Path) -> int | None:
@@ -421,6 +757,51 @@ def step_fallback_log(step: str, out: Path):
             os.environ.pop(switch_fallbacks.ENV, None)
         else:
             os.environ[switch_fallbacks.ENV] = previous
+
+
+@contextlib.contextmanager
+def fit_server_meter(step: str, out: Path):
+    """Point the step's GPU-fit clients at ``logs/fit_server_gpu_<step>.jsonl``
+    (``cv.experiments.gpu_fit.server.METER_ENV``); yields a function giving the step record's
+    ``fit_server_gpu_seconds`` (launch-busy seconds on the shared fit server attributed to this
+    step's requests, which the step's own :class:`GpuMeter` cannot see: the server is not one of
+    its processes) and ``fit_server_requests``; both absent when the step sent no request."""
+    from cv.experiments.gpu_fit import server
+
+    log = out / "logs" / f"fit_server_gpu_{step}.jsonl"
+    if log.is_file():
+        # Two rotations in the same second must not overwrite each other (rename replaces).
+        stamp = int(log.stat().st_mtime)
+        rotated = log.with_name(f"fit_server_gpu_{step}.{stamp}.jsonl")
+        n = 1
+        while rotated.exists():
+            rotated = log.with_name(f"fit_server_gpu_{step}.{stamp}-{n}.jsonl")
+            n += 1
+        log.rename(rotated)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    previous = os.environ.get(server.METER_ENV)
+    os.environ[server.METER_ENV] = str(log)
+
+    def summary() -> dict:
+        server._METER.flush()  # this process's own requests (in-process fits)
+        total = server.meter_total(log)
+        if not total["requests"]:
+            return {}
+        return {
+            "fit_server_gpu_seconds": total["gpu_seconds"],
+            "fit_server_requests": total["requests"],
+        }
+
+    try:
+        yield summary
+    finally:
+        # Write this process's buffered requests to the step's log before the destination
+        # is restored: a flush after that would drop them (or send them to an outer meter).
+        server._METER.flush()
+        if previous is None:
+            os.environ.pop(server.METER_ENV, None)
+        else:
+            os.environ[server.METER_ENV] = previous
 
 
 def _last_error(log: Path) -> str | None:
@@ -469,6 +850,11 @@ def step_upstream(args) -> dict:
         # NVDEC on the leased card: device 0 under CUDA_VISIBLE_DEVICES above. An index from
         # the dispatcher's environment would name another card (0 = the scoreboard card).
         env["TENNIS_VIDEO_DECODE"], env["TENNIS_NVDEC_GPU"] = "nvdec", "0"
+        card = os.environ.get("TENNIS_NVDEC_CARD", "").strip()
+        if card and card != str(args.gpu):
+            # TENNIS_NVDEC_CARD: the unleased decode stages also see that card (after the
+            # step's own, which stays device 0) and decode there (nvdec_video.requested_gpu).
+            env["CUDA_VISIBLE_DEVICES"] = f"{args.gpu},{card}"
     if getattr(args, "gpu_lease", None):
         env[gpu_lease.ENV_SPEC] = args.gpu_lease
         env[gpu_lease.ENV_LOG] = str(args.out / "logs" / "gpu_leases.jsonl")
@@ -497,10 +883,14 @@ def step_upstream(args) -> dict:
                 args.out / "logs" / "upstream_phase_a.log",
             )
     _broadcast_runner(command, env, args.out / "logs" / "upstream.log")
+    # TENNIS_POST_END_TAIL_S (default off): ball tracking past each attempt window, saved
+    # under OUT/post_end_tail for post-run research; nothing later in the run reads it.
+    tail = post_end_tail.run_for_product(args.out, args.match_id, env)
     return {
         "command": command,
         "score_vlm": SCORE_VLM,
         "score_vlm_server": "shared" if args.score_vlm_url else "per_match",
+        **({"post_end_tail": tail} if tail is not None else {}),
     }
 
 
@@ -742,7 +1132,18 @@ def step_beam(args) -> dict:
     )
 
     if getattr(args, "event_beam", "on") == "off":
-        return {"event_beam": "off"}
+        if s6_component_stitch.mode() != "on" and s6_terminal_waiver.mode() == "off":
+            return {"event_beam": "off"}  # nothing to run after the (absent) beam
+        # No beam, but the complete-point stitch and the terminal waiver still run on the
+        # first-fit / refit finals (an empty beam record): before, beam-off (and --beam
+        # deferred until its reprocess) silently forfeited every stitched complete.
+        _summary, attempts = fit_attempts(args.out / "fit")
+        refits = {}
+        if (args.out / "refit" / "REFIT.json").is_file():
+            refits = {r["attempt"]: r for r in _load(args.out / "refit" / "REFIT.json")["runs"]}
+        with attempt_pool(args.workers) as pool:
+            extra = _stitch_and_waive(args, attempts, refits, {}, pool)
+        return {"event_beam": "off", **extra}
     _summary, attempts = fit_attempts(args.out / "fit")
     wave = _load(args.out / "cascade" / "CASCADE_WAVE.json")
     timeouts = {j["attempt"]: j.get("timeout_seconds", 4200) for j in wave["jobs"]}
@@ -788,7 +1189,11 @@ def step_beam(args) -> dict:
             # A reprocess of some attempts reuses the match's own calibration (product_reprocess).
             calibration=getattr(args, "beam_calibration", None),
         )
+        extra = _stitch_and_waive(
+            args, attempts, refits, _load(args.out / "beam" / "BEAM.json"), pool
+        )
     return {k: summary[k] for k in ("attempts", "candidates", "fits", "attempts_changed")} | {
+        **extra,
         "audio_delay_frames": summary["calibration"]["delay_frames"],
         "audio_delay_confident": summary["calibration"]["confident"],
         **({"gpu_fit_cpu_fallbacks": fallbacks()} if gpu_fit_on() else {}),
@@ -796,16 +1201,35 @@ def step_beam(args) -> dict:
     }
 
 
+def _stitch_and_waive(args, attempts: list[dict], refits: dict, beam_record: dict, pool) -> dict:
+    """The complete-point stitch (``TENNIS_S6_STITCH``) and the terminal waiver
+    (``TENNIS_S6_TERMINAL_WAIVER``), each default off, over every attempt's final result:
+    after the beam when it ran (``beam_record`` its BEAM.json), else ({}) after first fit and
+    refit. The stitch rebuilds STITCH.json from these finals each time (a deferred beam's later
+    run re-stitches its changed attempts; nothing is counted twice)."""
+    out: dict = {}
+    if s6_component_stitch.mode() == "on":
+        # The joint refit of every attempt's final component fit (``s6_component_stitch``).
+        finals = [
+            (a["key"], _final_stage(a, refits, beam_record, args.out, stitches=False)[0])
+            for a in attempts
+        ]
+        stitched = s6_component_stitch.product_stitch(args.out, finals, pool)
+        out["stitch"] = {k: stitched[k] for k in ("attempts", "runs", "replaced")}
+    if s6_terminal_waiver.mode() != "off":
+        # Final-flight terminal waiver (after the stitch): every attempt's final result.
+        waived = s6_terminal_waiver.product_waive(
+            args.out,
+            [(a["key"], _final_stage(a, refits, beam_record, args.out)[0]) for a in attempts],
+        )
+        out["terminal_waiver"] = {k: waived[k] for k in ("attempts", "gate_waivable", "waived")}
+    return out
+
+
 def dense_flights(result: dict) -> dict[tuple, dict]:
-    """Fitted 3D flights of one S6 result keyed by (component index, flight index)."""
-    found = {}
-    for component in result.get("component_results") or []:
-        measurement = (component.get("result") or {}).get("measurement") or {}
-        for index, flight in enumerate(measurement.get("dense_flights") or []):
-            found[(component["component_index"], index)] = flight
-    for index, flight in enumerate((result.get("measurement") or {}).get("dense_flights") or []):
-        found[(None, index)] = flight
-    return found
+    """Fitted 3D flights of one S6 result keyed by (component, flight index, split fallback)
+    (``s6_emitted_states``)."""
+    return s6_emitted_states.dense_states(result)
 
 
 def _flight_record(verdict_flight: dict, dense: dict | None, step: int) -> dict:
@@ -824,7 +1248,35 @@ def _flight_record(verdict_flight: dict, dense: dict | None, step: int) -> dict:
             positions_m=dense["positions"][::step],
             positions_note=f"dense 240 Hz samples, every {step}th kept",
         )
+        # Spin package (TENNIS_S6_RIFLE_SPIN / TENNIS_S6_SPIN_TIE / lateral_kick): the decoded
+        # launch spin and each bounce's sideways kick; absent with every switch off.
+        if dense.get("launch_spin") is not None:
+            record["launch_spin"] = dense["launch_spin"]
+        kicks = [_bounce_spin(bounce) for bounce in dense.get("bounces") or []]
+        if any(kick is not None for kick in kicks):
+            record["bounces_spin"] = kicks
     return record
+
+
+_BOUNCE_SPIN_FIELDS = (
+    "passive_bounce_response",
+    "lateral_kick_mps",
+    "lateral_deflection_deg",
+    "lateral_roll_in",
+    "lateral_roll_used",
+)
+
+
+def _bounce_spin(bounce: dict) -> dict | None:
+    """One fitted bounce's spin record (lateral_kick), or None under the heading-preserving law."""
+    if "lateral_kick_mps" not in bounce:
+        return None
+    return {
+        "frame": bounce.get("frame"),
+        **{name: bounce.get(name) for name in _BOUNCE_SPIN_FIELDS},
+        "w_in_rad_s": bounce.get("w_in"),
+        "w_out_rad_s": bounce.get("w_out"),
+    }
 
 
 def attempt_flights(result: dict, step: int = 4) -> list[dict]:
@@ -834,14 +1286,11 @@ def attempt_flights(result: dict, step: int = 4) -> list[dict]:
     for flight in (result.get("verdict") or {}).get("flights") or []:
         if not flight.get("accepted"):
             continue
-        key = (flight.get("component_index"), flight.get("flight_index"))
-        match = dense.get(key)
-        if (
-            match is not None
-            and abs(float(match["start_frame"]) - float(flight["start_frame"])) > 1
-        ):
-            match = None
-        flights.append(_flight_record(flight, match, step))
+        # A split-fallback slot carries the split child's fit, not the component's rejected one.
+        record = _flight_record(flight, s6_emitted_states.emitted_state(flight, dense), step)
+        if flight.get("split_fallback"):
+            record["split_fallback"] = True
+        flights.append(record)
     return flights
 
 
@@ -889,6 +1338,10 @@ def _trim_record(flight: dict, trim: dict, dense: dict | None, step: int = 4) ->
     flight["bounces_xyz_m"] = [
         b["x"] for b in dense.get("bounces") or [] if float(b["frame"]) <= cut and "x" in b
     ]
+    if "bounces_spin" in flight:
+        flight["bounces_spin"] = [
+            b for b in flight["bounces_spin"] if b is None or float(b["frame"]) <= cut
+        ]
     flight["net_hits"] = sum(float(h["frame"]) <= cut for h in dense.get("net_hits") or [])
 
 
@@ -899,8 +1352,11 @@ def _cut_continuation(flight: dict, dense: dict | None, end: float, step: int = 
     if dense is None or not flight.get("positions_m"):
         return
     start, dense_end = float(dense["start_frame"]), float(dense["end_frame"])
-    after = [b for b in dense.get("bounces") or [] if float(b["frame"]) >= end]
-    if dense_end <= end + fit_only_bounce_rules.CONTINUATION_EPS and not after:
+    # A bounce at the (4-decimal span_key) end is the flight's own ending bounce: one tolerance
+    # for bounces, net hits and states, so rounding direction cannot move it to the continuation.
+    limit = end + fit_only_bounce_rules.CONTINUATION_EPS
+    after = [b for b in dense.get("bounces") or [] if float(b["frame"]) > limit]
+    if dense_end <= limit and not after:
         return
     flight["continuation"] = {
         "label": fit_only_bounce_rules.CONTINUATION,
@@ -917,9 +1373,34 @@ def _cut_continuation(flight: dict, dense: dict | None, end: float, step: int = 
     flight["end_xyz_m"] = positions[-1]
     flight["positions_m"] = positions[::step]
     flight["bounces_xyz_m"] = [
-        b["x"] for b in dense.get("bounces") or [] if float(b["frame"]) < end and "x" in b
+        b["x"] for b in dense.get("bounces") or [] if float(b["frame"]) <= limit and "x" in b
     ]
-    flight["net_hits"] = sum(float(h["frame"]) <= end for h in dense.get("net_hits") or [])
+    if "bounces_spin" in flight:
+        flight["bounces_spin"] = [
+            b for b in flight["bounces_spin"] if b is None or float(b["frame"]) <= limit
+        ]
+    flight["net_hits"] = sum(float(h["frame"]) <= limit for h in dense.get("net_hits") or [])
+
+
+def terminal_net_prefix_rule_decision(decision: dict, proposal: dict) -> dict:
+    """Reclassify only the states removed by an eligible terminal-net trim."""
+    if not proposal.get("eligible"):
+        raise ValueError("eligible witnessed net prefix required")
+    return {
+        **decision,
+        "demote": False,
+        "reason": None,
+        "reasons": [],
+        "bounces": [
+            {**b, "position": "after", "reason": None}
+            if float(b["fitted_frame"]) >= proposal["end_frame"]
+            else b
+            for b in decision["bounces"]
+        ],
+        "effective_end_frame": proposal["end_frame"],
+        "original_reasons": decision["reasons"],
+        "terminal_net_prefix": proposal,
+    }
 
 
 def apply_fit_only_bounce_rules(
@@ -928,6 +1409,8 @@ def apply_fit_only_bounce_rules(
     detector: fit_only_bounce_rules.DetectorRecord,
     clip: str,
     packet: Path | None,
+    *,
+    score_context: dict | None = None,
 ) -> dict[str, int]:
     """``TENNIS_FIT_ONLY_BOUNCE_RULES=on``: rules 1-3 on one attempt's ``attempt_flights``
     records (after ``validate_flights``). A demoted flight gets ``confirmed`` False, its reason
@@ -946,6 +1429,13 @@ def apply_fit_only_bounce_rules(
     spans = [verdict_span(f) for f in flights if f.get("confirmed")]
     decisions = fit_only_bounce_rules.evaluate_result(result, events, detector, clip, spans)
     dense = flight_validation._dense(result)
+    from cv.pipeline import terminal_net_prefix
+
+    prefix_on = terminal_net_prefix.enabled()
+    prefix_point = None
+    if prefix_on:
+        prefix_point = post_fit_checks.point_inputs(result)
+        prefix_point["score"] = score_context or {}
     tally: dict[str, int] = {}
     for flight in flights:
         span = verdict_span(flight)
@@ -958,6 +1448,41 @@ def apply_fit_only_bounce_rules(
         fit_only = [b for b in decision["bounces"] if b["fit_only"]]
         if not fit_only:
             continue
+        if prefix_on and decision["demote"]:
+            matched = next(
+                (
+                    i
+                    for i, f in enumerate(prefix_point["flights"])
+                    if post_fit_checks.span_key(f["start_frame"], f["end_frame"]) == span
+                ),
+                None,
+            )
+            measures = (
+                post_fit_checks.measure_scoreboard(prefix_point, matched)
+                if matched is not None
+                else {}
+            )
+            proposal = terminal_net_prefix.propose(
+                flight,
+                dense.get(round(float(flight["start_frame"]))),
+                decision,
+                events=point_end_tag.result_events(result),
+                detector=detector,
+                clip=clip,
+                score_measures=measures,
+                observed_frames=set(prefix_point["used_frames"]),
+            )
+            flight["terminal_net_prefix"] = proposal
+            if proposal["eligible"]:
+                if flight.get("trim"):
+                    proposal["previous_trim"] = dict(flight["trim"])
+                _trim_record(flight, proposal, dense.get(round(float(flight["start_frame"]))))
+                # Keep the S6 identity for subsequent checks after multiple trims.
+                flight["trim"]["end_frame_before"] = span[1]
+                decision = terminal_net_prefix_rule_decision(decision, proposal)
+                tally["terminal_net_prefix_retained"] = (
+                    tally.get("terminal_net_prefix_retained", 0) + 1
+                )
         flight["fit_only_bounce_rules"] = decision
         tally["flights_with_fit_only_bounce"] = tally.get("flights_with_fit_only_bounce", 0) + 1
         if decision["demote"]:
@@ -972,17 +1497,25 @@ def apply_fit_only_bounce_rules(
     return tally
 
 
+#: Flight blocks whose ``demote`` moves a flight out of the validated tier and its point out of
+#: complete (``camera_fallback_hold``: TENNIS_CAMERA_FALLBACK_HOLD, set only when on).
+DEMOTING_BLOCKS = (
+    "fit_only_bounce_rules",
+    "post_fit_checks",
+    "origin_guards",
+    "camera_fallback_hold",
+)
+
+
 def _demoted(flight: dict) -> bool:
-    """Left the validated tier by the fit-only bounce rules or the post-fit checks."""
-    return bool(
-        (flight.get("fit_only_bounce_rules") or {}).get("demote")
-        or (flight.get("post_fit_checks") or {}).get("demote")
-    )
+    """Left the validated tier by the fit-only bounce rules, the post-fit checks, the origin
+    guards or the camera-fallback hold."""
+    return any((flight.get(block) or {}).get("demote") for block in DEMOTING_BLOCKS)
 
 
 def _demotion_reasons(flight: dict) -> list[str]:
     out = []
-    for block in ("fit_only_bounce_rules", "post_fit_checks"):
+    for block in DEMOTING_BLOCKS:
         decision = flight.get(block) or {}
         if decision.get("demote"):
             out += list(decision["reasons"])
@@ -1059,8 +1592,127 @@ def apply_post_fit_checks(
     return tally
 
 
-def _final_stage(attempt: dict, refits: dict, beam: dict, out: Path):
-    """(stage folder, final source, fit row) of an attempt's final S6 result, or Nones."""
+def _terminal_record(
+    result: dict,
+    arms,
+    cameras,
+    binding,
+    candidates: dict,
+    image_height: float,
+    winner_side: str | None = None,
+) -> dict:
+    """Strict owner-rule reading of one attempt (``complete_point_strict.chain_from_result``)
+    with the terminal-evidence arms and their post-flight reads (no camera: the net and B2 arms
+    abstain). ``winner_side``: the score ledger's point winner (near/far) for the ``ledger``
+    guard; None (the assemble default) never blocks."""
+    camera = flight_support.camera_lookup(cameras) if cameras is not None else None
+    chain = complete_point_strict.chain_from_result(
+        result,
+        terminal_arms=arms,
+        winner_side=winner_side,
+        post_reads=lambda view: terminal_evidence.with_post_reads(
+            view, camera, candidates, image_height / 1080.0, arms
+        ),
+    )
+    verdict = complete_point_strict.strict_complete_point(chain)
+    return {
+        "schema": terminal_evidence.SCHEMA,
+        "strict_schema": complete_point_strict.SCHEMA,
+        "camera_binding": binding,
+        **({"winner_side": winner_side} if "ledger" in (arms or ()) else {}),
+        "terminal": chain.get("terminal"),
+        "strict_complete": verdict["complete"],
+        "strict_reasons": verdict["reasons"],
+        "receipt": chain.get("terminal_evidence"),
+    }
+
+
+def _ledger_winner_side(context: dict | None) -> str | None:
+    """Court side (near/far) of the ledger's point winner from one attempt's score context
+    (``post_fit_context``); None when the winner, server or server's end is unknown."""
+    context = context or {}
+    return terminal_evidence.winner_side(
+        context.get("winner_row"), context.get("server_row"), context.get("server_side")
+    )
+
+
+#: F7 (fable audit; pin-fix 2026-11-12). ``on``: the OUTCOMES strict flag also requires every
+#: published flight to be confirmed (its own ``validation.ok`` / ``confirmed``), not only free
+#: of the four demotion blocks. DEFINITION CHANGE: default ``off`` (the run pin's rule) until
+#: the coordinator/owner decides; the headline reader (``complete_point_strict.match_counts``
+#: with ``published``) already books an unconfirmed flight as not accepted.
+STRICT_CONFIRMED_ENV = "TENNIS_STRICT_REQUIRES_CONFIRMED"
+
+
+def strict_requires_confirmed() -> bool:
+    return os.environ.get(STRICT_CONFIRMED_ENV, "off").strip().lower() == "on"
+
+
+def _unconfirmed(flight: dict) -> bool:
+    """A published flight that failed post-validation or was otherwise not confirmed."""
+    return flight.get("confirmed") is False or (flight.get("validation") or {}).get("ok") is False
+
+
+def _published_terminal_record(
+    flights: list[dict], result: dict, *args, winner_side: str | None = None
+) -> dict:
+    """``_terminal_record`` read against the published flights: the strict chain reads the raw
+    S6 ``accepted`` flags, so a flight the rules, checks or guards demoted (``_demoted``, which
+    also clears the outcome's ``complete_point``) makes the attempt strictly incomplete too.
+    With ``TENNIS_STRICT_REQUIRES_CONFIRMED=on`` so does any unconfirmed flight (F7)."""
+    record = _terminal_record(result, *args, winner_side=winner_side)
+    if record["strict_complete"] and any(map(_demoted, flights)):
+        record["strict_complete"] = False
+        record["strict_reasons"] = [*record["strict_reasons"], "published_flight_demoted"]
+        # Which flights and why (measurement only): the cause otherwise lives only in the
+        # published 3D flights.
+        record["demoted_flights"] = [
+            {
+                "original_flight_index": flight.get("original_flight_index"),
+                "role": flight.get("role"),
+                "reasons": [
+                    reason
+                    for block in DEMOTING_BLOCKS
+                    if (flight.get(block) or {}).get("demote")
+                    for reason in (flight.get(block) or {}).get("reasons") or [block]
+                ],
+            }
+            for flight in flights
+            if _demoted(flight)
+        ]
+    if (
+        record["strict_complete"]
+        and strict_requires_confirmed()
+        and any(map(_unconfirmed, flights))
+    ):
+        record["strict_complete"] = False
+        record["strict_reasons"] = [*record["strict_reasons"], "published_flight_unconfirmed"]
+    return record
+
+
+def _no_terminal_record(attempt: dict, stage, terminal_arms) -> dict:
+    """The explicit strict reason of an attempt the terminal reading never evaluated
+    (measurement only; the S6 and strict verdicts are unchanged): no final fit (its first-fit
+    status, e.g. preparation_failed / preparation_held), or the terminal arms are off."""
+    reason = f"no_final_fit:{attempt.get('status') or 'none'}" if not stage else "terminal_arms_off"
+    return {
+        "schema": terminal_evidence.SCHEMA,
+        "evaluated": False,
+        "terminal": None,
+        "strict_complete": False,
+        "strict_reasons": [reason],
+    }
+
+
+def _final_stage(attempt: dict, refits: dict, beam: dict, out: Path, stitches: bool = True):
+    """(stage folder, final source, fit row) of an attempt's final S6 result, or Nones.
+
+    With ``TENNIS_S6_STITCH=on`` an accepted stitch over every slot of the attempt's final
+    component fit (``s6_component_stitch``, written by the beam step) replaces it."""
+    if stitches and s6_component_stitch.mode() == "on":
+        record = _stitch_records(out).get(attempt["key"])
+        if record is not None:
+            return Path(record["result_path"]).parent, "stitch", _load(record["job"])["row"]
     refit = refits.get(attempt["key"])
     moved = (beam.get("changed") or {}).get(attempt["key"])
     if moved:
@@ -1072,6 +1724,11 @@ def _final_stage(attempt: dict, refits: dict, beam: dict, out: Path):
     if attempt["status"] == "completed":
         return attempt["stage"], "first_fit", _load(attempt["job"])["row"]
     return None, None, None
+
+
+def _stitch_records(out: Path) -> dict:
+    path = out / "stitch" / "STITCH.json"
+    return _load(path)["replacing"] if path.is_file() else {}
 
 
 def post_fit_context(attempts: list[dict], refits: dict, beam: dict, out: Path) -> dict:
@@ -1128,18 +1785,81 @@ def step_assemble(args) -> dict:
     # validated tier the same way; recorded only when on.
     checks_on = post_fit_checks.enabled()
     checks_tally: dict[str, int] = {}
-    context = post_fit_context(attempts, refits, beam, args.out) if checks_on else {}
+    from cv.pipeline import terminal_net_prefix
+
+    prefix_on = terminal_net_prefix.enabled()
+    context = post_fit_context(attempts, refits, beam, args.out) if checks_on or prefix_on else {}
+    # Point-end guard (TENNIS_POINT_END_GUARD=annotate|demote): non-play score and dead tail
+    # on every flight after the checks; demote moves flagged flights out of the validated tier.
+    guard_mode = point_end_guard.mode()
+    guard_model = point_end_guard.load_model() if guard_mode != "off" else None
+    tail_cut = guard_model is not None and point_end_guard.tail_mode() == "cut"
+    guard_tally: dict[str, int] = {}
+    # Catastrophic catcher (TENNIS_CATASTROPHIC_CATCHER=annotate|demote): cheap physical
+    # consistency checks after the guard; demote moves flagged flights out of the validated tier.
+    catcher_mode = catastrophic_catcher.mode()
+    catcher_tally: dict[str, int] = {}
+    # Origin guards (TENNIS_S6_SPLIT_FALLBACK_GUARD / TENNIS_S6_GROUND_START_GUARD =
+    # annotate|demote): split-fallback slots re-checked on the child's own receipt, low starts
+    # on the detector's contact evidence; demote moves failing flights out of the validated tier.
+    split_guard = origin_guards.split_mode()
+    ground_guard = origin_guards.ground_mode()
+    latent_guard = origin_guards.latent_mode()
+    guards_tally: dict[str, int] = {}
+    # Flight-support witness (TENNIS_FLIGHT_SUPPORT_WITNESS=annotate|demote): the published
+    # flight against the raw candidates of both ball detectors (not the selected track) after
+    # the catcher; demote moves rejected flights out of the validated tier.
+    support_mode = flight_support.mode()
+    support_tally: dict[str, int] = {}
+    support_inputs: tuple[dict, float] | None = None
+    # Camera-fallback hold (TENNIS_CAMERA_FALLBACK_HOLD=<share>): a match whose point cameras
+    # fell back above the share publishes every flight demoted (camera_fallback_hold).
+    hold_share = camera_fallback_hold.threshold()
+    hold_decision = (
+        camera_fallback_hold.decide(
+            camera_fallback_hold.upstream_record(args.out / "upstream" / args.match_id),
+            hold_share,
+        )
+        if hold_share is not None
+        else None
+    )
+    hold_tally: dict[str, int] = {}
+    # Bounce consensus (TENNIS_BOUNCE_CONSENSUS=annotate|publish): fitted bounce combined with
+    # S6's self-calibrated picture witness, once all attempts are assembled (per-match offsets).
+    consensus_mode = bounce_consensus.mode()
+    # Terminal evidence (TENNIS_TERMINAL_EVIDENCE=<arms>|on): a versioned receipt of how each
+    # attempt's last flight ended (owner rule), read from the accepted fit plus the raw
+    # candidates after it; measurement only, complete_point is unchanged.
+    terminal_arms = terminal_evidence.arms()
+    # The ledger guard (arm "ledger") needs the point winner: assemble's own score context.
+    if "ledger" in (terminal_arms or ()) and not context:
+        context = post_fit_context(attempts, refits, beam, args.out)
+    terminal_tally: dict[str, int] = {}
+    point_attempt = dict(
+        zip(
+            (a["key"] for a in attempts),
+            point_end_guard.point_attempt_indices([a.get("ledger_row") or {} for a in attempts]),
+        )
+    )
+    # TENNIS_POINT_END_RALLY_VETO=last_attempt reads whether a later serve attempt follows.
+    last_serve = dict(
+        zip(
+            (a["key"] for a in attempts),
+            point_end_tag.last_serve_attempts([a.get("ledger_row") or {} for a in attempts]),
+        )
+    )
     for attempt in attempts:
         refit = refits.get(attempt["key"])
         moved = (beam.get("changed") or {}).get(attempt["key"])
         stage, source, row = _final_stage(attempt, refits, beam, args.out)
         flights, point_end, result = [], None, None
+        terminal_record = None
         if stage:
             result = _load(stage / "result.json")
             flights = attempt_flights(result)
             # Post-processing only: flights after an automatic point-end call stay
             # emitted, marked ``after_point_end`` for consumers to drop or keep.
-            point_end = point_end_tag.tag_result(result, flights)
+            point_end = point_end_tag.tag_result(result, flights, last_serve[attempt["key"]])
             for flight in flights:
                 flight["confirmed"] = True
             if validation == "on":
@@ -1159,6 +1879,7 @@ def step_assemble(args) -> dict:
                     detector,
                     attempt["clip"],
                     packet if source == "first_fit" else None,
+                    **({"score_context": context.get(attempt["key"]) or {}} if prefix_on else {}),
                 ).items():
                     rules_tally[key] = rules_tally.get(key, 0) + n
             if checks_on:
@@ -1166,6 +1887,92 @@ def step_assemble(args) -> dict:
                     result, flights, row, context.get(attempt["key"]) or {}
                 ).items():
                     checks_tally[key] = checks_tally.get(key, 0) + n
+            if guard_model is not None:
+                for key, n in point_end_guard.annotate_result(
+                    result,
+                    flights,
+                    attempt.get("ledger_row") or {},
+                    point_attempt[attempt["key"]],
+                    guard_model,
+                    demote=guard_mode == "demote",
+                    cut_tails=tail_cut,
+                ).items():
+                    guard_tally[key] = guard_tally.get(key, 0) + n
+            if catcher_mode != "off":
+                for key, n in catastrophic_catcher.annotate_result(
+                    result, flights, demote=catcher_mode == "demote"
+                ).items():
+                    catcher_tally[key] = catcher_tally.get(key, 0) + n
+            if split_guard != "off" or ground_guard != "off" or latent_guard != "off":
+                if ground_guard != "off" and detector is None:
+                    upstream = args.out / "upstream"
+                    detector = fit_only_bounce_rules.DetectorRecord.from_bytes(
+                        _load(upstream / "event_emissions.json"),
+                        (upstream / "event_emissions.predictions.npz").read_bytes(),
+                    )
+                for key, n in origin_guards.apply(
+                    result,
+                    flights,
+                    split=split_guard,
+                    ground=ground_guard,
+                    detector=detector,
+                    clip=attempt["clip"],
+                    latent=latent_guard,
+                ).items():
+                    guards_tally[key] = guards_tally.get(key, 0) + n
+            if hold_decision is not None:
+                for key, n in camera_fallback_hold.hold_flights(flights, hold_decision).items():
+                    hold_tally[key] = hold_tally.get(key, 0) + n
+            cameras = camera_binding = None
+            if support_mode != "off" or terminal_arms:
+                if support_inputs is None:
+                    support_inputs = flight_support.upstream_candidates(
+                        args.out / "upstream" / args.match_id
+                    )
+                from cv.pipeline import event_beam
+
+                cameras, camera_binding = flight_support.effective_cameras(
+                    _load(event_beam._resolve(row["cameras"])),
+                    result,
+                    [
+                        Path(stage) / "court_paint_cache",
+                        Path(attempt["stage"]) / "court_paint_cache",
+                    ],
+                )
+            if support_mode != "off":
+                for key, n in flight_support.annotate_result(
+                    result,
+                    flights,
+                    cameras,
+                    support_inputs[0].get(attempt["clip"], {}),
+                    support_inputs[1],
+                    demote=support_mode == "demote",
+                ).items():
+                    support_tally[key] = support_tally.get(key, 0) + n
+            if consensus_mode != "off":
+                bounce_consensus.pair_result(result, flights)
+            if terminal_arms:
+                terminal_record = _published_terminal_record(
+                    flights,
+                    result,
+                    terminal_arms,
+                    cameras,
+                    camera_binding,
+                    support_inputs[0].get(attempt["clip"], {}),
+                    support_inputs[1],
+                    winner_side=(
+                        _ledger_winner_side(context.get(attempt["key"]))
+                        if "ledger" in terminal_arms
+                        else None
+                    ),
+                )
+                kind = (terminal_record.get("receipt") or {}).get("kind")
+                verdict = (
+                    "strict_complete" if terminal_record["strict_complete"] else "strict_incomplete"
+                )
+                terminal_tally[verdict] = terminal_tally.get(verdict, 0) + 1
+                if kind:
+                    terminal_tally[kind] = terminal_tally.get(kind, 0) + 1
         if policy is None and attempt["job"].is_file():
             policy = _load(attempt["job"]).get("policy")
         outcomes.append(
@@ -1180,6 +1987,12 @@ def step_assemble(args) -> dict:
                 fit_job=product_outcomes.fit_job_record(files, attempt, args.out),
             )
         )
+        if terminal_record is not None:
+            # Measurement only: the S6 complete_point above is unchanged.
+            outcomes[-1]["terminal_evidence"] = terminal_record
+        else:
+            # Every attempt carries a strict reason (measurement only, nothing tallied).
+            outcomes[-1]["terminal_evidence"] = _no_terminal_record(attempt, stage, terminal_arms)
         if any(_demoted(f) for f in flights):
             # A point whose flight the rules or checks demoted is not complete in the
             # validated tier.
@@ -1202,7 +2015,13 @@ def step_assemble(args) -> dict:
             }
         )
         if best_effort:
-            demoting = trim or rules_on or checks_on
+            demoting = (
+                trim
+                or rules_on
+                or checks_on
+                or "demote" in (split_guard, ground_guard)
+                or bool(hold_decision and hold_decision["held"])
+            )
             confirmed = [f for f in flights if f["confirmed"]] if demoting else flights
             slots = best_effort_tier.attempt_rows(result, confirmed, row) if result else []
             if demoting:
@@ -1221,14 +2040,38 @@ def step_assemble(args) -> dict:
             s6_complete.append(
                 bool(((result or {}).get("verdict") or {}).get("complete_point")) and not demoted
             )
+    consensus_tally = (
+        bounce_consensus.apply(
+            [f for r in rows for f in r["accepted_flights"]], publish=consensus_mode == "publish"
+        )
+        if consensus_mode != "off"
+        else {}
+    )
+    # Point ending (TENNIS_POINT_ENDING=record|events): per-attempt ending record after the
+    # flights are final; events mode also reads the event decoder's bounce proposals.
+    ending_mode = point_ending.mode()
+    ending_tally = (
+        point_ending.annotate(
+            rows,
+            _load(args.out / "upstream" / "event_emissions.json")
+            if ending_mode in ("events", "events_serve")
+            else [],
+            ending_mode,
+        )
+        if ending_mode != "off"
+        else {}
+    )
     steps = {step: _load(args.out / "steps" / f"{step}.json") for step in FIT_STEPS}
     document = {
         "schema": SCHEMA,
         "match_id": args.match_id,
         "source_video": provenance.file_record(args.video),
+        **source_resolution.match_result_fields(args.out),
         "code": provenance.git_record(REPO),
         "observation_origin": "automatic",
         "evaluation_labels_read": False,
+        # Present only with TENNIS_POST_END_TAIL_S: where the saved tail is (no flight reads it).
+        **post_end_tail.match_result_field(args.out),
         # The law the fitting steps ran under; a step marker without one predates the switch.
         "court_bounce_law": {
             **bounce_reference.law_record(),
@@ -1266,10 +2109,18 @@ def step_assemble(args) -> dict:
             "wall_seconds": round(sum(s["wall_seconds"] for s in steps.values()), 1),
             "cpu_seconds": round(sum(s["cpu_seconds"] for s in steps.values()), 1),
             "gpu_seconds": round(sum(s["gpu_seconds"] for s in steps.values()), 1),
+            # Shared fit-server launch time for this match's requests (not in gpu_seconds).
+            "fit_server_gpu_seconds": round(
+                sum(s.get("fit_server_gpu_seconds") or 0 for s in steps.values()), 1
+            ),
             "by_step": {
                 name: {k: s[k] for k in ("wall_seconds", "cpu_seconds", "gpu_seconds")}
                 for name, s in steps.items()
             },
+            # Every attempt of FIT_STEPS only (upstream, fit, cascade, refit, beam; retries included):
+            # MATCH_RESULT is written at assemble, before portal, pose, racket and compact run.
+            # RECEIPT.totals.all_attempts (product_queue) covers every step, pose and racket too.
+            "all_attempts_fit_steps": all_attempt_totals(steps.values()),
             "qwen_gpu_seconds_in_calls": cost.get("qwen_gpu_seconds_new"),
         },
         "event_beam": {
@@ -1305,6 +2156,100 @@ def step_assemble(args) -> dict:
         ),
         **(
             {
+                "terminal_net_prefix": {
+                    "switch": "on",
+                    "schema": terminal_net_prefix.SCHEMA,
+                    "retained": rules_tally.get("terminal_net_prefix_retained", 0),
+                    "note": "Only the witnessed terminal net approach is retained; "
+                    "post-net modelled bounces are not validated. Existing gates still apply.",
+                }
+            }
+            if prefix_on
+            else {}
+        ),
+        **(
+            {
+                "point_end_guard": {
+                    "switch": guard_mode,
+                    "tail_switch": "cut" if tail_cut else "off",
+                    "schema": point_end_guard.SCHEMA,
+                    "model_sha256": guard_model["sha256"],
+                    "threshold": guard_model["threshold"],
+                    "tally": guard_tally,
+                    "note": "Each flight carries non_play (classifier score and flag) and "
+                    "non_play_tail (the published path after the ball is dead). Consumers drop "
+                    "flagged flights and cut paths at non_play_tail.from_frame when flagged; "
+                    "demote also moves flagged flights to the best-effort tier.",
+                }
+            }
+            if guard_model is not None
+            else {}
+        ),
+        **(
+            {
+                "catastrophic_catcher": {
+                    "switch": catcher_mode,
+                    "schema": catastrophic_catcher.SCHEMA,
+                    "checks": {k: list(v) for k, v in catastrophic_catcher.CHECKS.items()},
+                    "checks_sha256": catastrophic_catcher.CHECKS_SHA256,
+                    "tally": catcher_tally,
+                    "note": "Each flight carries catastrophic_catcher (fired checks and the "
+                    "measures they read). Consumers may drop flagged flights; demote also moves "
+                    "flagged flights to the best-effort tier.",
+                }
+            }
+            if catcher_mode != "off"
+            else {}
+        ),
+        **(
+            {
+                "terminal_evidence": {
+                    "switch": ",".join(sorted(terminal_arms)),
+                    "schema": terminal_evidence.SCHEMA,
+                    "params": terminal_evidence.params(),
+                    "post_read_schema": terminal_post_read.SCHEMA,
+                    "post_read_params": terminal_post_read.params(),
+                    "strict_schema": complete_point_strict.SCHEMA,
+                    "tally": terminal_tally,
+                    "note": "Each attempt carries terminal_evidence: the strict owner-rule "
+                    "reading of its last flight's ending (receipt with schema and params, the "
+                    "strict verdict and reasons). Measurement only; complete_point unchanged.",
+                }
+            }
+            if terminal_arms
+            else {}
+        ),
+        **(
+            {
+                "flight_support": {
+                    "switch": support_mode,
+                    "schema": flight_support.SCHEMA,
+                    "params": flight_support.params_document(),
+                    "tally": support_tally,
+                    "note": "Each flight carries flight_support (its reprojection against the raw "
+                    "candidates of both ball detectors: support, rival, origin continuation). "
+                    "Consumers may drop rejected flights; demote also moves them to the "
+                    "best-effort tier.",
+                }
+            }
+            if support_mode != "off"
+            else {}
+        ),
+        **(
+            {
+                "camera_fallback_hold": {
+                    **hold_decision,
+                    "tally": hold_tally,
+                    "note": "When held, every flight of the match carries camera_fallback_hold "
+                    "(demote) with confirmed False and stays listed (best-effort tier); no "
+                    "attempt is complete. Not a camera correction: nothing was refitted.",
+                }
+            }
+            if hold_decision is not None
+            else {}
+        ),
+        **(
+            {
                 "post_fit_checks": {
                     "switch": "on",
                     "checks_version": post_fit_checks.CHECKS_VERSION,
@@ -1318,6 +2263,17 @@ def step_assemble(args) -> dict:
             if checks_on
             else {}
         ),
+        **(
+            origin_guards.document_block(split_guard, ground_guard, guards_tally, latent_guard)
+            if split_guard != "off" or ground_guard != "off" or latent_guard != "off"
+            else {}
+        ),
+        **(
+            {"bounce_consensus": bounce_consensus.document_block(consensus_mode, consensus_tally)}
+            if consensus_mode != "off"
+            else {}
+        ),
+        **(point_ending.document_block(ending_mode, ending_tally) if ending_mode != "off" else {}),
         "yield": None,
         "yield_note": "No labels exist for this broadcast; no reference-flight yield is claimed.",
         "attempts": rows,
@@ -1331,6 +2287,7 @@ def step_assemble(args) -> dict:
             "attempts": rows,
         }
         extra = {"best_effort": layer}
+    wrong_accept_risk.annotate(document)
     _save(args.out / "MATCH_RESULT.json", document)
     extra = {**(extra or {}), **failure_records(args, outcomes, document)} or None
     product_outcomes.write(
@@ -1366,6 +2323,50 @@ def failure_records(args, outcomes: list[dict] | None, match_result: dict | None
     except Exception as error:  # noqa: BLE001 - review artifact; never fails a match
         records["missed_play"] = {"error": f"{type(error).__name__}: {error}"}
     return records
+
+
+def stitch_portal(out: Path, staging: Path, index: dict, root: Path, repo: Path, label: str):
+    """``TENNIS_S6_STITCH=on``: each attempt whose final fit is a stitch (``_final_stage``) is
+    shown as that one stitched fit. Its document replaces the attempt's index entry (keyed by
+    the attempt, ``stitch_key`` the child), and the replaced entry's documents and frame
+    folders (source overview and independent components) are removed, so the portal shows
+    exactly what ``OUTCOMES.json`` counts."""
+    from cv.viz import export_local_s6 as shared
+
+    exported, failed = [], []
+    data = staging / "data"
+    for key, chosen in sorted(_stitch_records(out).items()):
+        if chosen is None:
+            continue
+        manifest_path = Path(chosen["manifest_path"])
+        row = _load(manifest_path)["rows"][0]
+        try:
+            entry = shared.export_case(
+                row, Path(chosen["result_path"]), manifest_path, staging, root, repo, label
+            )
+        except Exception as error:  # noqa: BLE001 - recorded; the component fits stay shown
+            failed.append({"attempt": key, "error": f"{type(error).__name__}: {error}"})
+            continue
+        # Every earlier document and frame folder of this attempt goes, including those of a
+        # first fit an earlier replacement (refit, beam) left unindexed.
+        stem = f"automatic_s6_{key}"
+        for path in [data / f"{stem}.json", *data.glob(f"{stem}__*.json")]:
+            if path.name != entry.get("file"):
+                path.unlink(missing_ok=True)
+        frames = staging / "frames"
+        for path in [frames / stem, *frames.glob(f"{stem}__*")]:
+            if path.name != entry.get("clip") and path.is_dir():
+                shutil.rmtree(path)
+        entry.update(
+            stitch_key=entry["key"],
+            key=key,
+            parent_source_key=key,
+            product_final_source="stitch",
+            stitch_members=chosen["members"],
+        )
+        index["points"] = [p for p in index["points"] if p.get("key") != key] + [entry]
+        exported.append(key)
+    return {"exported": exported, "failed": failed}
 
 
 def step_portal(args) -> dict:
@@ -1430,6 +2431,11 @@ def step_portal(args) -> dict:
         entry["product_final_source"] = source
         index["points"] = [p for p in index["points"] if p.get("key") != entry.get("key")] + [entry]
         (beamed if source == "event_beam" else replaced).append(attempt)
+    stitched = (
+        stitch_portal(args.out, staging, index, root, repo, f"{label} · after the component stitch")
+        if s6_component_stitch.mode() == "on"
+        else None
+    )
     index["count"] = len(index["points"])
     legacy._write_json(index_path, index, pretty=True)
     if best_effort_tier.enabled():
@@ -1442,15 +2448,23 @@ def step_portal(args) -> dict:
             names = player_names.run(args.out, args.match_id, root / player_names.METADATA, staging)
         except Exception as error:  # noqa: BLE001 - recorded; the viewer falls back to near/far
             names = {"error": f"{type(error).__name__}: {error}"}
+    # TENNIS_POINT_ENDING=events_serve: the serve evidence needs the identity just stamped.
+    ending_tally = point_ending.reannotate_result(args.out)
     return {
         "staging": str(staging),
         "player_names": names,
+        **({"point_ending_reannotated": ending_tally} if ending_tally is not None else {}),
         "exported_attempts": report["exported_attempts"],
         "held_before_fitting": len(report["held_before_fitting"]),
         "native_clock_holds": report.get("native_clock_holds", []),
         "cascade_refits_replaced": replaced,
         "event_beam_replaced": beamed,
         "cascade_refit_export_failures": failed,
+        **(
+            {"stitch_replaced": stitched["exported"], "stitch_export_failures": stitched["failed"]}
+            if stitched is not None
+            else {}
+        ),
     }
 
 
@@ -1554,6 +2568,60 @@ def step_pose(args) -> dict:
     }
 
 
+def step_racket(args) -> dict:
+    """Racket path around every shot (``racket_path``, TENNIS_RACKET_PATH=on), after the pose
+    and before ``compact`` (it reads the native frames, the fitter's cameras and the pose). The
+    detectors run on one leased card (``gpu_lease`` stage ``racket_path``); a failure is recorded
+    and does not fail the match."""
+    from cv.pipeline import racket_path
+
+    if not racket_path.enabled():
+        return {"skipped": f"{racket_path.ENV}=off"}
+    if not (args.out / "upstream" / args.match_id / "audit_frames_native_1080").is_dir():
+        return {"skipped": "native frames already compacted"}
+    if not (args.out / "pose" / "player_pose_3d_v1.npz").is_file():
+        return {"skipped": "no pose"}
+    command = [sys.executable, "-m", "cv.pipeline.racket_path", "run", "--out", str(args.out)]
+    command += ["--device", "0"]
+    log = args.out / "logs" / "racket.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(args.gpu)}
+    saved = {key: os.environ.get(key) for key in (gpu_lease.ENV_SPEC, gpu_lease.ENV_LOG)}
+    if getattr(args, "gpu_lease", None):
+        os.environ[gpu_lease.ENV_SPEC] = args.gpu_lease
+        os.environ[gpu_lease.ENV_LOG] = str(args.out / "logs" / "gpu_leases.jsonl")
+        env[gpu_lease.ENV_SPEC] = os.environ[gpu_lease.ENV_SPEC]
+        env[gpu_lease.ENV_LOG] = os.environ[gpu_lease.ENV_LOG]
+        env.pop(gpu_lease.ENV_HELD, None)
+        # The leases choose the card (racket_path sets the mask before CUDA starts); a mask
+        # of the runner's default card here would pin the detectors to card 0.
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    started = time.time()
+    try:
+        with log.open("a") as handle:
+            handle.write(f"$ {' '.join(command)}\n")
+            handle.flush()
+            # the step leases a card only around its detectors (racket_path.run_contacts)
+            completed = subprocess.run(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    receipt = args.out / "racket" / "racket_path_v1.json"
+    if completed.returncode != 0 or not receipt.is_file():
+        return {"status": "failed", "returncode": completed.returncode, "error": _last_error(log)}
+    document = _load(receipt)
+    return {
+        "status": "done",
+        "receipt": provenance.file_record(receipt),
+        "status_counts": document.get("status_counts"),
+        "timing": document.get("timing"),
+        "wall_seconds": round(time.time() - started, 1),
+    }
+
+
 def step_compact(args) -> dict:
     """Overlay layer, then bounded per-match disk: portal clips, archives, bulk deleted."""
     from cv.pipeline import product_artifacts
@@ -1600,23 +2668,39 @@ def step_fit_only_documents(args) -> dict | None:
     from cv.pipeline import fit_only_bounce_documents
     from cv.viz import export_connected_3d as legacy
 
-    if not (fit_only_bounce_rules.enabled() or post_fit_checks.enabled()):
+    tail_cut = point_end_guard.mode() != "off" and point_end_guard.tail_mode() == "cut"
+    hold_on = camera_fallback_hold.threshold() is not None
+    if not (fit_only_bounce_rules.enabled() or post_fit_checks.enabled() or tail_cut or hold_on):
         return None
     data = args.out / "portal" / "3d" / "data"
     if not data.is_dir() or not (args.out / "MATCH_RESULT.json").is_file():
         return {"skipped": "no staged portal or match result"}
     try:
         tally = {"documents": 0, "changed": 0, "demoted_flights": 0, "continuation_frames": 0}
+        index = portal_documents.load_index(data)
         for attempt in _load(args.out / "MATCH_RESULT.json").get("attempts") or []:
+            validated_ends = {
+                round(float(f["start_frame"]), 4): float(f["end_frame"])
+                for f in attempt.get("accepted_flights") or []
+                if f.get("confirmed") and (f.get("terminal_net_prefix") or {}).get("eligible")
+            }
+            if tail_cut:
+                # A cut dead tail (TENNIS_POINT_END_GUARD_TAIL=cut): the viewer path past the
+                # dead frame is shown as modelled continuation, in either tier.
+                for f in attempt.get("accepted_flights") or []:
+                    if f.get("dead_tail_cut"):
+                        key = round(float(f["start_frame"]), 4)
+                        cut = float(f["dead_tail_cut"]["from_frame"])
+                        validated_ends[key] = min(validated_ends.get(key, cut), cut)
             demoted = {
                 round(float(f["start_frame"]), 4): _demotion_reasons(f)
                 for f in attempt.get("accepted_flights") or []
                 if _demoted(f)
             }
-            key = attempt["key"]
-            paths = [data / f"automatic_s6_{key}.json"]
-            paths += sorted(data.glob(f"automatic_s6_{key}__component_*.json"))
-            loaded = {path: _load(path) for path in paths if path.is_file()}
+            # Only the documents the index names: a refit or beam replacement leaves the first
+            # fit's component documents on disk, unindexed (``portal_documents``).
+            paths = portal_documents.attempt_paths(data, attempt["key"], index)
+            loaded = {path: _load(path) for path in paths}
             # The overlay lives in the attempt document, so every document of a pieced point is
             # labelled with the states of all its pieces (as the post-hoc retier does).
             states: dict = {}
@@ -1624,7 +2708,10 @@ def step_fit_only_documents(args) -> dict | None:
                 states.update(fit_only_bounce_documents.flight_states(document))
             for path, document in loaded.items():
                 document, summary = fit_only_bounce_documents.label_document(
-                    document, demoted, states
+                    document,
+                    demoted,
+                    states,
+                    **({"validated_ends": validated_ends} if validated_ends else {}),
                 )
                 tally["documents"] += 1
                 if summary.get("changed"):
@@ -1662,7 +2749,25 @@ def step_flight_overlay(args) -> dict:
     return {"status": "done", **summary}
 
 
-STEPS = ("upstream", "fit", "cascade", "refit", "beam", "assemble", "portal", "pose", "compact")
+def _racket_steps() -> tuple[str, ...]:
+    """``racket`` runs only with TENNIS_RACKET_PATH=on (off: no step, no marker)."""
+    from cv.pipeline import racket_path
+
+    return ("racket",) if racket_path.enabled() else ()
+
+
+STEPS = (
+    "upstream",
+    "fit",
+    "cascade",
+    "refit",
+    "beam",
+    "assemble",
+    "portal",
+    "pose",
+    *_racket_steps(),
+    "compact",
+)
 #: The steps whose time ``MATCH_RESULT.json`` reports (it is written by ``assemble``).
 FIT_STEPS = STEPS[:5]
 
@@ -1708,9 +2813,11 @@ def step_declared_empty(args, step: str, declared: Path) -> dict:
         "schema": SCHEMA,
         "match_id": args.match_id,
         "source_video": provenance.file_record(args.video),
+        **source_resolution.match_result_fields(args.out),
         "code": provenance.git_record(REPO),
         "observation_origin": "automatic",
         "evaluation_labels_read": False,
+        **post_end_tail.match_result_field(args.out),
         "no_processable_attempts": record,
         "counts": counts,
         "cost": {"paid_usd": 0.0, "by_model": {}, "paid_calls": 0},
@@ -1723,6 +2830,7 @@ def step_declared_empty(args, step: str, declared: Path) -> dict:
         "yield_note": "No processable attempts were found; nothing was fitted.",
         "attempts": [],
     }
+    wrong_accept_risk.annotate(document)
     _save(args.out / "MATCH_RESULT.json", document)
     product_outcomes.write(
         args.out,
@@ -1741,6 +2849,8 @@ def step_declared_empty(args, step: str, declared: Path) -> dict:
 
 def run(args) -> dict:
     """Every step in order; ``OUTCOMES.json`` is refreshed after each and on failure."""
+    _bind_event_detector_v3(args)
+    _bind_event_spotter_union(args)
     args.out.mkdir(parents=True, exist_ok=True)
     records = {}
     for step in STEPS:
@@ -1758,6 +2868,63 @@ def run(args) -> dict:
         if step == args.until:
             break
     return records
+
+
+def _bind_event_detector_v3(args) -> None:
+    """Bind an opt-in before completed step markers can bypass configuration checks."""
+    binding_path = args.out / "EVENT_DETECTOR_V3.json"
+    candidate = getattr(args, "event_detector_v3_model", None)
+    threshold = getattr(args, "event_detector_v3_threshold", None)
+    if candidate is None and threshold is None:
+        if binding_path.exists():
+            raise ValueError(
+                "this output belongs to event detector v3; resume with its original flags"
+            )
+        return
+    # This validates paired flags, the threshold and the export sidecar/checkpoint SHA.
+    command = upstream_command(args)
+    binding = {
+        "schema": "event_detector_v3_run_v1",
+        "checkpoint": provenance.file_record(command[command.index("--event-model") + 1]),
+        "marginal_threshold": float(threshold),
+    }
+    if binding_path.exists():
+        if _load(binding_path) != binding:
+            raise ValueError(
+                "event detector v3 configuration changed; use a fresh output directory"
+            )
+        return
+    if (args.out / "upstream").exists() or any((args.out / "steps").glob("*.json")):
+        raise ValueError(
+            "event detector v3 needs a fresh output directory; prior upstream may be cached"
+        )
+    _save(binding_path, binding)
+
+
+def _bind_event_spotter_union(args) -> None:
+    """A spotter-union output resumes only with the switch on, and the reverse."""
+    binding_path = args.out / "EVENT_SPOTTER_UNION.json"
+    if not getattr(args, "event_spotter_union", False):
+        if binding_path.exists():
+            raise ValueError(
+                "this output belongs to the event spotter union; resume with --event-spotter-union"
+            )
+        return
+    from cv.pipeline import event_spotter_union
+
+    binding = {
+        "schema": "event_spotter_union_run_v1",
+        "model": event_spotter_union.SOURCE,
+        "rule": event_spotter_union.RULE,
+        "pin": {name: digest for name, digest in event_spotter_union.PIN.items()},
+    }
+    if binding_path.exists():
+        if _load(binding_path) != binding:
+            raise ValueError("event spotter union changed; use a fresh output directory")
+        return
+    if (args.out / "upstream").exists() or any((args.out / "steps").glob("*.json")):
+        raise ValueError("the event spotter union needs a fresh output directory")
+    _save(binding_path, binding)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1838,6 +3005,23 @@ def parser() -> argparse.ArgumentParser:
         "find (fixed-camera feeds; default off)",
     )
     p.add_argument(
+        "--event-spotter-union",
+        action="store_true",
+        help="upstream: add secondary event rows from the whole-frame E2E-Spot tennis spotter "
+        "(cv.pipeline.event_spotter_union; default off; S6 reads them with "
+        "TENNIS_S6_SAME_TYPE_MERGE_MS and TENNIS_S6_SECONDARY_GROUND_GUARD)",
+    )
+    p.add_argument(
+        "--event-detector-v3-model",
+        type=Path,
+        help="upstream: opt in to a compatible exported R3D16 v3 checkpoint and its SHA-bound JSON sidecar (default off); requires --event-detector-v3-threshold",
+    )
+    p.add_argument(
+        "--event-detector-v3-threshold",
+        type=float,
+        help="upstream: explicit decoder marginal threshold calibrated on development data; requires --event-detector-v3-model",
+    )
+    p.add_argument(
         "--event-adjudication",
         choices=("fitter", "paid"),
         default=None,
@@ -1874,17 +3058,35 @@ def parser() -> argparse.ArgumentParser:
         default="on",
         help="post-validation of accepted flights at assemble (off: every accepted flight confirmed)",
     )
+    p.add_argument(
+        "--sub1080-ingest",
+        choices=source_resolution.INGEST_MODES,
+        default="refuse",
+        help=(
+            "sub-1080 sources: refuse (default, the pin's rule), upscale_screened (only a source "
+            "whose manifest records a screened_720 court-screen pass), or upscale "
+            "(any 720p+, recorded as unscreened_720); see cv/pipeline/source_resolution.py"
+        ),
+    )
     p.add_argument("--until", choices=STEPS, help="stop after this step")
     return p
 
 
 def main() -> None:
-    from cv.pipeline import math_threads
+    from cv.pipeline import math_threads, numeric_profile
 
     math_threads.apply()
+    numeric_profile.apply()  # children (stages, S6 fits) start on the pinned paths
+    from cv.pipeline import gpu_mps
+
+    gpu_mps.apply()  # TENNIS_GPU_MPS=on: children are MPS clients (default off)
     args = parser().parse_args()
     args.video = args.video.resolve()
     args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    # Sub-1080 sources: the tier record and, when switched on, the upscaled file every step reads.
+    args.video, tier = source_resolution.resolve_ingest(args.video, args.out, args.sub1080_ingest)
+    _save(args.out / source_resolution.RECORD, tier)
     print(json.dumps(run(args), indent=2, default=str))
 
 

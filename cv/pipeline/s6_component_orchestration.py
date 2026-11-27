@@ -22,6 +22,22 @@ SCHEMA = "labeled_s6_contact_component_source_v1"
 ALLOCATION = "contact_component_allocation"
 
 
+def stitched_allocation(budget: dict, first: int, last: int) -> dict:
+    """``s6_component_stitch``: members' wall and search seconds pooled, their largest caps."""
+    members = budget["components"][first : last + 1]
+    pooled = deepcopy(members[0])
+    pooled.update(
+        wall_seconds=sum(float(m["wall_seconds"]) for m in members),
+        search_seconds=sum(float(m["search_seconds"]) for m in members),
+        coarse_iterations=max(int(m["coarse_iterations"]) for m in members),
+        refine_iterations=max(int(m["refine_iterations"]) for m in members),
+        flight_weight=sum(int(m["flight_weight"]) for m in members),
+        executable=all(bool(m["executable"]) for m in members),
+        stitch_members=list(range(first, last + 1)),
+    )
+    return pooled
+
+
 def _integers(total: int, weights: list[int]) -> list[int]:
     if type(total) is not int or total < 1:
         raise ValueError("positive source integer iteration budget required")
@@ -268,6 +284,27 @@ def retry_child_policy(
     )
 
 
+def stitch_child_policy(
+    source_policy: dict, child_packet: dict, budget: dict, first: int, stitch_allocation: dict
+) -> dict:
+    """``s6_component_stitch``: the members' pooled allocation, frozen beside the source budget."""
+    applied, _ = scope.applied_policy(source_policy, child_packet)
+    return (
+        applied
+        | {
+            k: stitch_allocation[k]
+            for k in ("coarse_iterations", "refine_iterations", "search_seconds")
+        }
+        | {
+            ALLOCATION: dict(
+                budget=deepcopy(budget),
+                allocation=deepcopy(budget["components"][first]),
+                component_stitch=deepcopy(stitch_allocation),
+            )
+        }
+    )
+
+
 def validate_policy(policy: dict, attempt: dict) -> dict:
     contract = scope.validate(attempt)
     binding = policy.get(ALLOCATION)
@@ -280,6 +317,20 @@ def validate_policy(policy: dict, attempt: dict) -> dict:
     index = contract["component"]["component_index"]
     if budget != expected or binding["allocation"] != expected["components"][index]:
         raise ValueError("component allocation differs from original source budget")
+    stitch = contract.get(scope.STITCH_RECEIPT_FIELD)
+    if stitch is not None:
+        pooled = binding.get("component_stitch")
+        members = list(range(stitch["first_component"], stitch["last_component"] + 1))
+        if not isinstance(pooled, dict) or pooled.get("stitch_members") != members:
+            raise ValueError("stitch requires its frozen pooled member allocation")
+        if pooled != stitched_allocation(budget, members[0], members[-1]):
+            raise ValueError("stitch allocation differs from its members' source allocations")
+        expected_policy = stitch_child_policy(
+            budget["source_policy"], dict(attempts=[attempt]), budget, index, pooled
+        )
+        if policy != expected_policy:
+            raise ValueError("component numerical recipe differs from its frozen source allocation")
+        return pooled
     split = contract.get(preparation.SPLIT_RECEIPT_FIELD)
     if split is not None:
         child = binding.get("split_fallback")
@@ -497,17 +548,26 @@ def _child_producer(row: dict, input_dir: Path, plan: Path, configuration: dict)
     return dict(automatic_provenance=_record(path))
 
 
+VIEWED_PACKET = "viewed_source_packet.json"
+
+
 def _source_refs(
-    row: dict, destination: Path, seed_failure: bool, replaced_packet: bool
+    row: dict,
+    destination: Path,
+    seed_failure: bool,
+    replaced_packet: bool,
+    viewed: bool = False,
 ) -> dict | None:
     """File records of the four component source documents (lean receipts), or None.
 
-    The packet is the row's frozen packet, or the saved seed-failure source packet; any other
-    in-memory packet has no file and stays embedded."""
+    The packet is the row's frozen packet, the saved seed-failure source packet or the saved
+    ``abstained_contact_scope`` view; any other in-memory packet has no file and stays embedded."""
     if not scope.lean_receipts():
         return None
     if seed_failure:
         packet = _record(destination / "seed_failure_source_packet.json")
+    elif viewed:
+        packet = _record(destination / VIEWED_PACKET)
     elif replaced_packet:
         return None
     else:
@@ -517,6 +577,59 @@ def _source_refs(
         packet=packet,
         labels=row["labels"],
         cameras=row["cameras"],
+    )
+
+
+def ordinary_scope_components(attempt: dict) -> bool:
+    """Whether an ordinary-scope attempt goes to the component route (default off).
+
+    ``TENNIS_S6_ORDINARY_SCOPE_COMPONENTS=on`` (events-operating-point 2026-10-25): the component
+    route runs only on unresolved-ending packets, and on automatic attempts that scope is mostly
+    created by the decoder's own retained abstentions (declared unresolved source boundaries).
+    A lower event operating point accepts those rows, the scope turns ordinary and the attempt
+    falls to the whole-point search (panel F at floor 0: 15 attempts left the component route,
+    -8/+3 flights). With the switch an ordinary-scope attempt WITHOUT a resolved physical ending
+    is viewed as a component inventory exactly as the shipped seed-failure fallback views it
+    (`as_unresolved_source`), so the component route no longer depends on abstentions. Attempts
+    with a resolved physical ending, and bound components, keep ordinary behavior.
+    """
+    import os
+
+    mode = os.environ.get("TENNIS_S6_ORDINARY_SCOPE_COMPONENTS", "off")
+    if mode not in ("off", "on"):
+        raise ValueError("TENNIS_S6_ORDINARY_SCOPE_COMPONENTS must be off or on")
+    if mode == "off":
+        return False
+    if scope.active(attempt):
+        return False
+    return (attempt.get("observation_scope") or {}).get("physical_ending") is None
+
+
+def abstained_contact_scope(attempt: dict) -> dict | None:
+    """The per-flight hold receipt for an ordinary attempt with a merged span (default off).
+
+    ``TENNIS_S6_ABSTAINED_CONTACT_SCOPE=flight``: see ``preparation.ABSTAINED_CONTACT_SCOPE_ENV``.
+    Only an ordinary-scope source without a resolved physical ending is viewed; bound components
+    and resolved endings keep ordinary behavior. Input-only: nothing is fitted to decide.
+    """
+    if preparation.abstained_contact_scope_mode() == preparation.ABSTAINED_CONTACT_SCOPE_OFF:
+        return None
+    if scope.active(attempt):
+        return None
+    if (attempt.get("observation_scope") or {}).get("physical_ending") is not None:
+        return None
+    spans = preparation.interior_multiple_ground_spans(attempt["events"])
+    if not spans:
+        return None
+    return dict(
+        schema="s6_abstained_contact_scope_v1",
+        mode=preparation.ABSTAINED_CONTACT_SCOPE_FLIGHT,
+        refusal=preparation.INTERIOR_GROUNDS_REFUSAL,
+        interior_multiple_ground_spans=spans,
+        semantics=(
+            "whole-point topology refused by input; attempt viewed as a component inventory so "
+            "only the merged span is held; no contact added, no label edited"
+        ),
     )
 
 
@@ -531,8 +644,13 @@ def run_source(
     source_packet: dict | None = None,
     seed_failure: str | None = None,
     whole_point: dict | None = None,
+    scope_view: dict | None = None,
 ) -> dict:
-    """Dispatch only an unresolved source; resolved sources keep ordinary behavior."""
+    """Dispatch only an unresolved source; resolved sources keep ordinary behavior.
+
+    ``scope_view`` is the ``abstained_contact_scope`` receipt of an ordinary packet viewed as a
+    component inventory; its viewed packet is saved and bound like the seed-failure packet.
+    """
     from cv.pipeline import s6_contact_prefix_scope as prefix
     from cv.experiments.connected_shooting import candidate_attempts as attempts
 
@@ -548,6 +666,28 @@ def run_source(
     if declaration.get("schema") != prefix.UNRESOLVED_INPUT_SCHEMA:
         if seed_failure is not None:
             raise ValueError("seed-failure fallback still lacks an unresolved inventory")
+        view = abstained_contact_scope(original) if source_packet is None else None
+        if view is not None:
+            return run_source(
+                row,
+                output,
+                policy,
+                timeout,
+                execute=execute,
+                started=started,
+                source_packet=preparation.as_unresolved_source(packet, refusal=view["refusal"]),
+                scope_view=view,
+            )
+        if source_packet is None and ordinary_scope_components(original):
+            return run_source(
+                row,
+                output,
+                policy,
+                timeout,
+                execute=execute,
+                started=started,
+                source_packet=preparation.as_unresolved_source(packet),
+            )
         ordinary = execute(row, output, {**policy, "contact_components": "off"}, timeout)
         if ordinary.get("seed_failure_fallback"):
             stage.save(output / "cases" / row["key"] / "result.json", ordinary)
@@ -560,17 +700,27 @@ def run_source(
                     raise ValueError("seed-failure stash already present")
                 destination.rename(stash)
             remaining = max(1.0, timeout - (work_clock.now("orchestration") - started))
-            return run_source(
+            from cv.pipeline import s6_contract_recovery
+
+            routed = run_source(
                 row,
                 output,
                 policy,
                 remaining,
                 execute=execute,
                 started=started,
-                source_packet=preparation.as_unresolved_source(packet),
+                source_packet=preparation.as_unresolved_source(
+                    packet, s6_contract_recovery.component_class(ordinary.get("reason", ""))
+                ),
                 seed_failure=str(ordinary.get("reason") or "no completed candidate"),
                 whole_point=ordinary,
             )
+            receipt = s6_contract_recovery.component_receipt(ordinary.get("reason", ""))
+            if receipt:
+                routed.update(receipt)
+                routed = s6_contract_recovery.hold_unknown_origin(routed)
+                stage.save(output / "cases" / row["key"] / "result.json", routed)
+            return routed
         ordinary["contact_components"] = dict(
             status="not_applicable_source_scope", requested_mode=preparation.MODE
         )
@@ -618,7 +768,15 @@ def run_source(
     stage.save(destination / "component_budget.json", budget)
     if seed_failure is not None:
         stage.save(destination / "seed_failure_source_packet.json", packet)
-    refs = _source_refs(row, destination, seed_failure is not None, source_packet is not None)
+    if scope_view is not None:
+        stage.save(destination / VIEWED_PACKET, packet)
+    refs = _source_refs(
+        row,
+        destination,
+        seed_failure is not None,
+        source_packet is not None,
+        viewed=scope_view is not None,
+    )
     jobs = []
     for index, component in enumerate(plan["components"]):
         child_packet, child_labels = scope.bind(plan, packet, labels, cameras, index, refs=refs)
@@ -674,6 +832,14 @@ def run_source(
         **(
             {"seed_failure_source_packet": _record(destination / "seed_failure_source_packet.json")}
             if seed_failure is not None
+            else {}
+        ),
+        **(
+            {
+                "viewed_source_packet": _record(destination / VIEWED_PACKET),
+                preparation.ABSTAINED_CONTACT_SCOPE_FIELD: deepcopy(scope_view),
+            }
+            if scope_view is not None
             else {}
         ),
     )
@@ -1093,6 +1259,11 @@ def run_source(
             if seed_failure is not None
             else {}
         ),
+        **(
+            {preparation.ABSTAINED_CONTACT_SCOPE_FIELD: deepcopy(scope_view)}
+            if scope_view is not None
+            else {}
+        ),
     )
     stage.save(destination / "result.json", result)
     return result
@@ -1109,16 +1280,19 @@ def validate_result(
     if [r["component_index"] for r in records] != list(range(len(plan["components"]))):
         raise ValueError("exactly one result slot per original prepared component required")
     split_records = (result.get("split_fallback") or {}).get("records") or []
-    if (
-        result["verdict"]
-        != aggregate(
-            plan,
-            records,
-            seed_failure=result.get("attempt_seed_failure"),
-            split_records=split_records,
-        )
-        or result.get("complete_original_source") is not False
-    ):
+    expected = aggregate(
+        plan,
+        records,
+        seed_failure=result.get("attempt_seed_failure"),
+        split_records=split_records,
+    )
+    if (result.get("contract_recovery") or {}).get("unknown_origin_flights_held"):
+        # Contract recovery holds accepted unknown-origin flights after aggregation
+        # (s6_contract_recovery.hold_unknown_origin); replay it so the hold is checked, not refused.
+        from cv.pipeline import s6_contract_recovery
+
+        expected = s6_contract_recovery.hold_unknown_origin({"verdict": expected})["verdict"]
+    if result["verdict"] != expected or result.get("complete_original_source") is not False:
         raise ValueError("aggregate differs from original component emissions")
     if result.get("continuity_between_components") is not False:
         raise ValueError("disconnected components cannot assert continuity")
@@ -1144,6 +1318,8 @@ def validate_result(
     originals = [json.loads(paths[k].read_text()) for k in ("packet", "labels", "cameras")]
     if result.get("seed_failure_fallback"):
         originals[0] = read(execution["seed_failure_source_packet"])
+    elif execution.get("viewed_source_packet") is not None:
+        originals[0] = read(execution["viewed_source_packet"])
     preparation.validate(
         plan,
         *originals,
@@ -1159,7 +1335,9 @@ def validate_result(
         raise ValueError("component budget or job roster changed")
     source_records = dict(
         plan=execution["plan"],
-        packet=execution.get("seed_failure_source_packet", row["packet"]),
+        packet=execution.get(
+            "seed_failure_source_packet", execution.get("viewed_source_packet", row["packet"])
+        ),
         labels=row["labels"],
         cameras=row["cameras"],
     )

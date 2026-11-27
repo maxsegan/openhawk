@@ -860,3 +860,66 @@ def test_the_alternate_camera_witness_needs_the_near_baseline_in_the_picture():
     assert not witness["near_baseline_seen"] and not witness["accepted"]
     # The wide envelope (Paris main camera) keeps its rule.
     assert court_topology.wide_view_witness(shifted, lowered)["near_baseline_seen"]
+
+
+def _outer_court() -> tuple[np.ndarray, np.ndarray]:
+    """An elevated outer-court camera far behind the near baseline (Monte Carlo 2021 outer
+    court, trial-720p lane): the whole court is a small trapezoid, baselines 0.30 of the frame
+    height apart."""
+    image = np.full((540, 960, 3), (60, 100, 190), np.uint8)
+    image_corners = np.float32([[154, 311], [806, 311], [394, 148], [557, 148]])
+    world_corners = np.float32(
+        [[0, 0], [court.COURT_W, 0], [0, court.COURT_L], [court.COURT_W, court.COURT_L]]
+    )
+    homography = cv2.getPerspectiveTransform(image_corners, world_corners)
+    inverse = np.linalg.inv(homography)
+    for start, end in court._court_model():
+        pixels = cv2.perspectiveTransform(np.float32([[start, end]]), inverse)[0]
+        cv2.line(
+            image,
+            tuple(np.rint(pixels[0]).astype(int)),
+            tuple(np.rint(pixels[1]).astype(int)),
+            (250, 250, 250),
+            2,
+        )
+    return image, homography
+
+
+def test_an_outer_court_camera_solves_only_inside_the_outer_court_envelope():
+    image, expected = _outer_court()
+    for envelope in (court_topology.STANDARD_VIEW_ENVELOPE, court_topology.WIDE_VIEW_ENVELOPE):
+        with court_topology.broadcast_view_envelope(envelope):
+            assert not court_topology._standard_broadcast_view(expected, 960, 540)
+            with pytest.raises(ValueError, match="topology and surface witnesses"):
+                court_topology.solve_court_h_topology(
+                    image, surface_witness_policy=court_topology.SHADE_LINES_POLICY
+                )
+
+    with court_topology.broadcast_view_envelope(court_topology.OUTER_COURT_ENVELOPE):
+        assert court_topology._standard_broadcast_view(expected, 960, 540)
+        solution = court_topology.solve_court_h_topology(
+            image, surface_witness_policy=court_topology.SHADE_LINES_POLICY
+        )
+        witness = court_topology.wide_view_witness(image, solution.homography)
+    residuals = _landmark_residuals(expected, solution.homography)
+    assert np.median(residuals) <= 2.0 and residuals.max() <= 6.0
+    assert witness["accepted"] and witness["near_baseline_seen"]
+
+
+def test_the_outer_court_envelope_keeps_the_standard_proposals_and_the_strict_witness():
+    envelope = court_topology.OUTER_COURT_ENVELOPE
+    assert not envelope.ordered_line_pairs
+    assert envelope.maximum_line_tilt == court_topology.STANDARD_VIEW_ENVELOPE.maximum_line_tilt
+    assert envelope.horizontal_extent == court_topology.STANDARD_VIEW_ENVELOPE.horizontal_extent
+    assert envelope.witness_requires_near_baseline and envelope.witness_minimum_margin >= 0.03
+    assert envelope.minimum_surface_score >= 0.65 and envelope.near_baseline_min_y >= 0.45
+    # Only this envelope keeps an unrefined anchor the far-baseline refinement spoilt.
+    assert envelope.unrefined_witness_fallback
+    assert not any(
+        other.unrefined_witness_fallback
+        for other in (
+            court_topology.STANDARD_VIEW_ENVELOPE,
+            court_topology.WIDE_VIEW_ENVELOPE,
+            court_topology.ALT_CAMERA_ENVELOPE,
+        )
+    )

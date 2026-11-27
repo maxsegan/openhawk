@@ -338,8 +338,17 @@ def typical_spacing(spans: np.ndarray) -> float | None:
 # --------------------------------------------------------------------------- flags
 
 
+def _shortfall_explains(evidence: dict) -> bool:
+    """A short stream is the cause only when its missing stretch is most of the flag. A whole-match
+    flag spans the match, so a stream that stops short near the end does not explain it (advisory
+    2026-11-26: Bencic-Linette's 611 s audio tail had been named the cause of an 8,332 s loss)."""
+    reached = min(g["reached_seconds"] for g in evidence["coverage"])
+    span = max(1.0, evidence["t1"] - evidence["t0"])
+    return evidence["t1"] - max(evidence["t0"], reached) >= 0.5 * span
+
+
 def _cause(evidence: dict, context: dict) -> str:
-    if evidence.get("coverage"):
+    if evidence.get("coverage") and _shortfall_explains(evidence):
         return "source_read_short:" + ",".join(sorted({g["reader"] for g in evidence["coverage"]}))
     if context["attempts"] == 0 and (context["longest_shot_seconds"] or 0) >= (
         CONTINUOUS_FEED_SECONDS
@@ -357,8 +366,8 @@ def _confidence(evidence: dict, context: dict) -> str:
     changes = len(evidence.get("score_changes") or [])
     play = evidence["play_view_seconds"]
     rhythm = evidence["hit_rhythm_chains"]
-    if evidence.get("coverage"):
-        return "high"
+    if evidence.get("coverage") and _shortfall_explains(evidence):
+        return "high"  # confidence follows the cause: a short tail on a longer loss does not count
     if evidence.get("edge") and not evidence.get("whole_match"):
         if changes >= EDGE_MIN_CHANGES and play >= EDGE_MIN_PLAY_SECONDS:
             return "medium"
@@ -431,8 +440,10 @@ def build(upstream: Path, match_id: str | None = None) -> dict:
         if not (len(in_gap) or cover or whole):
             if not (is_long and play >= PLAY_MIN_SECONDS and (gap_chains or dropped)):
                 continue
-        if cover or whole:
-            t0 = max(lo, min([g["reached_seconds"] for g in cover] or [lo]))
+        if whole:
+            t0, t1 = lo, hi  # the whole match; a short stream stays as evidence in "coverage"
+        elif cover:
+            t0 = max(lo, min(g["reached_seconds"] for g in cover))
             t1 = hi
         elif len(in_gap):
             t0 = max(lo, float(in_gap.min()) - SCORE_LAG_SECONDS)

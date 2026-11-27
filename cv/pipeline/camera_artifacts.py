@@ -121,6 +121,15 @@ def fit_match_rig_prior(
         and str(point_records[row.point]["source"]).startswith("direct")
         and row.net_pixels is not None
     ]
+    from cv.pipeline import camera_cal
+
+    if camera_cal.rescue_shared_mode() == "exclude":
+        rescued = camera_cal.rescued_net_sources()
+        observations = [
+            row
+            for row in observations
+            if str(point_records[row.point].get("net_cord_source")) not in rescued
+        ]
     if not observations:
         return None
     if len(observations) > MAXIMUM_RIG_PRIOR_ANCHORS:
@@ -250,6 +259,11 @@ def _load_frame_track(match_out: Path) -> dict[str, dict[int, tuple[np.ndarray, 
     return track
 
 
+#: ``TENNIS_CAMERA_RESCUE_SHARED=exclude``: per-frame expansion of camera_cal's unrescued point
+#: cameras (``camera_cal.UNRESCUED_POINT_CAMERA``); the shared centre fits on it.
+UNRESCUED_FRAME_CAMERA = "camera_P_per_frame_point_unrescued_v1.npz"
+
+
 def expand_point_cameras(
     match_out: Path, frames_dir: str, output_name: str = "camera_P_per_frame_v1.npz"
 ) -> Path:
@@ -257,9 +271,27 @@ def expand_point_cameras(
 
     Without ``court_H_per_frame_v1.npz`` this falls back to the previous behaviour: the
     point camera repeated verbatim with ``frame_scope="point_static"``. ``output_name``
-    differs when ``camera_shared_centre`` rewrites the vertical columns afterwards.
+    differs when ``camera_shared_centre`` rewrites the vertical columns afterwards. Under
+    ``TENNIS_CAMERA_RESCUE_SHARED=exclude`` with an unrescued point file present, that file is
+    expanded too (``UNRESCUED_FRAME_CAMERA``).
     """
-    point_camera = np.load(match_out / "camera_P_per_point.npz", allow_pickle=True)
+    output = _expand_point_cameras(match_out, frames_dir, output_name, "camera_P_per_point.npz")
+    from cv.pipeline import camera_cal
+
+    if (
+        camera_cal.rescue_shared_mode() == "exclude"
+        and (match_out / camera_cal.UNRESCUED_POINT_CAMERA).is_file()
+    ):
+        _expand_point_cameras(
+            match_out, frames_dir, UNRESCUED_FRAME_CAMERA, camera_cal.UNRESCUED_POINT_CAMERA
+        )
+    return output
+
+
+def _expand_point_cameras(
+    match_out: Path, frames_dir: str, output_name: str, point_name: str
+) -> Path:
+    point_camera = np.load(match_out / point_name, allow_pickle=True)
     frame_track = _load_frame_track(match_out)
     optional_defaults = {
         "reliable": False,

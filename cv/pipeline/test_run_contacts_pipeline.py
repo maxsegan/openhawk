@@ -1,5 +1,6 @@
 from argparse import Namespace
 import json
+import pytest
 
 from cv.pipeline.artifact_cache import write_stage_receipt
 
@@ -114,6 +115,29 @@ def test_partial_timing_holds_require_usable_points(tmp_path) -> None:
     cadence.write_text(json.dumps({"points": 10, "timing_holds": 10}))
     assert accept_partial_timing_holds(args, stage, 2) is None
     assert accept_partial_timing_holds(args, stage, 1) is None
+
+
+def test_whole_match_context_decides_fully_held_reel(tmp_path, monkeypatch) -> None:
+    from run_contacts_pipeline import accept_partial_timing_holds
+
+    args = _args(tmp_path)
+    args.allow_partial_timing_holds = True
+    stage = build_stages(args)[1]
+    (tmp_path / "frame_cadence_v1.json").write_text(json.dumps({"points": 3, "timing_holds": 3}))
+    context = tmp_path / "context.json"
+    record = {"schema": "whole_match_cadence_context_v1", "match_id": args.match}
+    context.write_text(json.dumps({**record, "production_proceeds": True}))
+    monkeypatch.setenv("TENNIS_TIMING_HOLD_CONTEXT", str(context))
+
+    accepted = accept_partial_timing_holds(args, stage, 2)
+    assert accepted["timing_held_points"] == 3
+    assert accepted["whole_match_context"]["production_proceeds"] is True
+    context.write_text(json.dumps({**record, "production_proceeds": False}))
+    (tmp_path / "frame_cadence_v1.json").write_text(json.dumps({"points": 3, "timing_holds": 1}))
+    assert accept_partial_timing_holds(args, stage, 2) is None
+    context.write_text(json.dumps({**record, "match_id": "other", "production_proceeds": True}))
+    with pytest.raises(ValueError):
+        accept_partial_timing_holds(args, stage, 2)
 
 
 def test_non_frame_stage_requires_every_nonempty_output(tmp_path) -> None:

@@ -156,9 +156,11 @@ def _gpu_ready() -> bool:
 
 
 @pytest.mark.skipif(not _gpu_ready(), reason="needs PyNvVideoCodec, a CUDA GPU and ffmpeg")
-def test_nvdec_outputs_are_byte_identical(tmp_path, monkeypatch):
+@pytest.mark.parametrize("feed", ["device", "host"])  # TENNIS_NVDEC_FEED
+def test_nvdec_outputs_are_byte_identical(tmp_path, monkeypatch, feed):
     # Seek between the extraction windows (forward, ahead, then behind) on this short clip.
     monkeypatch.setattr(nvdec_video, "SEEK_AHEAD_SECONDS", 0.5)
+    monkeypatch.setattr(nvdec_video, "FEED", feed)
     gpu = os.environ.get("TENNIS_NVDEC_TEST_GPU", "0")
     seeks = []
     real_open = nvdec_video._Decoder._open
@@ -319,3 +321,19 @@ def test_a_video_starting_after_its_audio_keeps_cpu_frame_indices(tmp_path, monk
         assert outputs[1] == outputs[0]
     else:  # rollback: indices start at the first picture, two slots early
         assert outputs[1] == outputs[0][2 * frame :]
+
+
+def test_decode_card_is_used_where_visible(monkeypatch):
+    monkeypatch.setenv("TENNIS_VIDEO_DECODE", "nvdec")
+    monkeypatch.setenv("TENNIS_NVDEC_GPU", "0")
+    monkeypatch.delenv("TENNIS_NVDEC_CARD", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,0")
+    assert nvdec_video.requested_gpu() == 0
+    monkeypatch.setenv("TENNIS_NVDEC_CARD", "0")
+    assert nvdec_video.requested_gpu() == 1  # the scoreboard card, after the step's own
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")  # a leased stage: only its card
+    assert nvdec_video.requested_gpu() == 0
+    monkeypatch.setenv("TENNIS_VIDEO_DECODE", "nvdec:5")  # an explicit index still wins
+    assert nvdec_video.requested_gpu() == 5
+    monkeypatch.setenv("TENNIS_VIDEO_DECODE", "cpu")
+    assert nvdec_video.requested_gpu() is None

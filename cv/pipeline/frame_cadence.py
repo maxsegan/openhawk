@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 SHOWINFO_TIME = re.compile(r"pts_time:([0-9.]+)")
@@ -29,6 +30,29 @@ SYSTEMATIC_DUPLICATE_RATE = 0.05
 MINIMUM_SYSTEMATIC_DUPLICATES = 5
 SOURCE_TIMESTAMP_GAP = "source_timestamp_gap"
 NATIVE_EPOCH_DISCONTINUITY = "native_epoch_discontinuity"
+#: Longest equivalence group a standard exposure-rate conversion produces (4:5 pulldown and
+#: every 2x/2:3 doubling stay well inside it). Longer groups are static holds: a frozen
+#: picture, a replay still or a graphic.
+MAXIMUM_CONVERSION_HOLD = 5
+#: ``TENNIS_FRAME_CADENCE_LONG_HOLD`` (cadence-leak-20261103). Default ``short_groups``: the
+#: systematic-repeat verdict is measured on conversion-length groups only, over the active
+#: frames outside long static holds, so one long hold no longer hides a doubled source.
+#: ``legacy`` restores the former rule (any active group longer than five frames switches the
+#: verdict off, e.g. a 25p source doubled to 50 fps with one 51-frame still passed as 50 fps).
+LONG_HOLD_ENV = "TENNIS_FRAME_CADENCE_LONG_HOLD"
+LONG_HOLD_POLICIES = ("short_groups", "legacy")
+#: With a long hold present, conversion-length repeats must also be sustained: present in at
+#: least this share of the one-second windows outside the holds (0.8). A 25p doubling or pulldown
+#: repeats in every window; a 30p broadcast graphic stinger played into a native 59.94 feed
+#: (a burst of pairs beside its own still, rotation clips 2026-11-03) repeats in one or two.
+SUSTAINED_WINDOW_SHARE = 0.8
+
+
+def long_hold_policy() -> str:
+    value = os.environ.get(LONG_HOLD_ENV, "").strip().lower() or LONG_HOLD_POLICIES[0]
+    if value not in LONG_HOLD_POLICIES:
+        raise ValueError(f"{LONG_HOLD_ENV} must be one of {LONG_HOLD_POLICIES}, not {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -47,6 +71,10 @@ class CadenceResult:
     effective_unique_fps: float
     decision: str
     reasons: list[str]
+    long_hold_policy: str = field(default_factory=lambda: long_hold_policy())
+    long_hold_frames: int = 0
+    short_hold_duplicate_rate: float = 0.0
+    sustained_window_share: float | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -72,6 +100,19 @@ def equivalence_groups(duplicate_frames: list[int]) -> list[list[int]]:
 
 def _inside_spans(frame: int, spans: list[list[float]]) -> bool:
     return any(float(start) <= frame <= float(end) for start, end in spans)
+
+
+def _sustained_share(
+    active_frames: list[int], long_frames: set[int], short_duplicates: list[int], fps: float
+) -> float:
+    """Share of one-second windows (outside long holds) that contain a short repeat."""
+    frames = [frame for frame in active_frames if frame not in long_frames]
+    width = max(1, round(fps))
+    repeated = set(short_duplicates)
+    windows = [frames[start : start + width] for start in range(0, len(frames), width)]
+    windows = [window for window in windows if 2 * len(window) >= width] or windows
+    hits = sum(any(frame in repeated for frame in window) for window in windows)
+    return hits / max(1, len(windows))
 
 
 def classify_cadence(
@@ -100,16 +141,37 @@ def classify_cadence(
     duplicate_rate = len(active_duplicates) / max(1, len(active_frames))
     # A sustained static picture can look like a very large equivalence group, but
     # it is not an exposure-rate conversion.  Standard broadcast conversions have
-    # short holds: up through five frames for 23.976 -> 29.97 4:5 pulldown.
-    # Keep the compatibility argument above for callers that used the former
+    # short holds: up through five frames for 23.976 -> 29.97 4:5 pulldown.  Such holds
+    # are excluded from the systematic-repeat measure (``LONG_HOLD_ENV``).  Keep the compatibility argument above for callers that used the former
     # heuristic; regularity is determined later by cadence_action().
     del minimum_isolated_fraction
-    largest_group = max((len(group) for group in active_groups), default=0)
-    systematic = (
-        len(active_duplicates) >= minimum_systematic_duplicates
-        and duplicate_rate >= systematic_duplicate_rate
-        and largest_group <= 5
+    policy = long_hold_policy()
+    long_groups = [group for group in active_groups if len(group) > MAXIMUM_CONVERSION_HOLD]
+    long_frames = {
+        frame for group in long_groups for frame in group if _inside_spans(frame, active_spans)
+    }
+    short_duplicates = [frame for frame in active_duplicates if frame not in long_frames]
+    short_rate = len(short_duplicates) / max(1, len(active_frames) - len(long_frames))
+    sustained = (
+        round(_sustained_share(active_frames, long_frames, short_duplicates, fps), 6)
+        if long_groups
+        else None
     )
+    if policy == "legacy":
+        systematic = (
+            len(active_duplicates) >= minimum_systematic_duplicates
+            and duplicate_rate >= systematic_duplicate_rate
+            and not long_groups
+        )
+    else:
+        # A long static hold is not evidence either way: judge the conversion-length
+        # repeats on the frames outside the holds.  Without a long hold this is exactly the
+        # legacy rule; with one, the repeats must also be sustained across the clip.
+        systematic = (
+            len(short_duplicates) >= minimum_systematic_duplicates
+            and short_rate >= systematic_duplicate_rate
+            and (sustained is None or sustained >= SUSTAINED_WINDOW_SHARE)
+        )
     reasons = ["systematic_repeated_visual_frames"] if systematic else []
     duration_seconds = frame_count / fps
     return CadenceResult(
@@ -127,6 +189,10 @@ def classify_cadence(
         effective_unique_fps=round((frame_count - len(duplicates)) / duration_seconds, 6),
         decision="timing_hold" if systematic else "timing_usable",
         reasons=reasons,
+        long_hold_policy=policy,
+        long_hold_frames=len(long_frames),
+        short_hold_duplicate_rate=round(short_rate, 6),
+        sustained_window_share=sustained,
     )
 
 
@@ -347,6 +413,7 @@ def main() -> None:
     payload = {
         "schema": "frame_cadence_audit_v1",
         "detector": MPDECIMATE,
+        "long_hold_policy": long_hold_policy(),
         "points": len(rows),
         "timing_holds": len(held),
         "timing_hold_matches": held_matches,

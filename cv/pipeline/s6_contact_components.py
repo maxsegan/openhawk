@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import os
 
 from cv.experiments.connected_shooting import source_flight_coverage as coverage
 from cv.experiments.connected_shooting.labeled_event_occurrence import record_hash
@@ -73,6 +74,29 @@ OUT_BOUNCE_ENDING_ON = "on"
 OUT_BOUNCE_ENDING_MODES = (OUT_BOUNCE_ENDING_OFF, OUT_BOUNCE_ENDING_ON)
 OUT_BOUNCE_ENDING_FIELD = "out_bounce_ending"
 OUT_BOUNCE_MARGIN_M = 0.75
+#: Default off; ``TENNIS_ENDING_OUT_AGREEMENT=on`` enables. The out-bounce call
+#: reads the bounce row's upstream court transport, which the S6 fit can contradict
+#: (its court-paint refit moved the far baseline): final-shot d000, Marozsan-Quinn
+#: pt0037, read y 24.76 m where the accepted flight's bounce sits at y 18.73 m, and
+#: four real rally flights were refused. ``fitted_bounce`` keeps the call on the plan
+#: as a receipt but refuses no later origin for it: planning cannot see a fit. The
+#: post-fit point-end tag keeps the call only when no accepted flight's fitted bounce
+#: at that frame contradicts it (``point_end_tag.out_call_agreement``).
+OUT_AGREEMENT_ENV = "TENNIS_ENDING_OUT_AGREEMENT"
+OUT_AGREEMENT_FIELD = "out_bounce_agreement"
+OUT_AGREEMENT_OFF = "off"
+OUT_AGREEMENT_FITTED = "fitted_bounce"
+OUT_AGREEMENT_MODES = (OUT_AGREEMENT_OFF, OUT_AGREEMENT_FITTED)
+
+
+def out_agreement_mode(environ=None) -> str:
+    """``fitted_bounce`` when ``TENNIS_ENDING_OUT_AGREEMENT=on``, else ``off``."""
+    value = (os.environ if environ is None else environ).get(OUT_AGREEMENT_ENV, "off")
+    if value not in ("on", "off"):
+        raise ValueError(f"{OUT_AGREEMENT_ENV} must be on or off, not {value!r}")
+    return OUT_AGREEMENT_FITTED if value == "on" else OUT_AGREEMENT_OFF
+
+
 #: Default off. ``supplied`` releases an interior contact-to-contact flight held
 #: only by one labelled ``ambiguous`` bounce inside it: that bounce's unresolved
 #: occurrence and the source boundary built from the same interval stop being
@@ -150,6 +174,9 @@ TERMINAL_KINDS = (
     "net_stop",
     *SPAN_ENDPOINT_KINDS,
 )
+#: Set by ``as_unresolved_source`` on a contract-recovery inventory (s6_contract_recovery).
+CONTRACT_RECOVERY_FIELD = "contract_recovery_inventory"
+
 #: Default-off. A joined multi-flight component that dies or rejects is refit
 #: as one-flight children; every child that passes is kept. Explicit ``off``
 #: and an absent key leave the maximal joined roster unchanged.
@@ -553,19 +580,30 @@ def _barriers(source: dict, labels: dict) -> list[dict]:
         if event.get("clip", source["point_clip"]) == source["point_clip"] and event.get(
             "event_type"
         ) in ("source_cut", "ending"):
-            if event["event_type"] == "ending" and role.supported(event):
+            if (
+                event["event_type"] == "ending"
+                and role.supported(event)
+                and not source.get(CONTRACT_RECOVERY_FIELD)
+            ):
                 # An automatic net ending is the consumer marker beside the
                 # net_hit. The endings switch already closes that flight. It is
                 # not a resolved point ending, and it must not veto the
                 # component partition when the whole-point net-stop seed dies.
                 if not _automatic_net_ending_marker(event, labels):
-                    raise ValueError(
-                        "resolved source ending contradicts unresolved component preparation"
+                    if not seed_failure_ending_boundary(source):
+                        raise ValueError(
+                            "resolved source ending contradicts unresolved component preparation"
+                        )
+                    add(
+                        "declared_source_boundary",
+                        event.get("frame_interval", []),
+                        label_event_index=index,
                     )
                 continue
-            add(
-                "declared_source_boundary", event.get("frame_interval", []), label_event_index=index
-            )
+            interval = event.get("frame_interval", [])
+            if not interval and source.get(CONTRACT_RECOVERY_FIELD) and "frame" in event:
+                interval = [event["frame"], event["frame"]]  # contract-recovery ending boundary
+            add("declared_source_boundary", interval, label_event_index=index)
     contacts = [e for e in source["events"] if e["event_type"] == "contact"]
     for index, event in enumerate(contacts[1:], 1):
         if role.typed_serve(event):
@@ -643,12 +681,63 @@ def _inventory_window(attempt: dict) -> list[int]:
     return [lo, hi]
 
 
-def as_unresolved_source(packet: dict) -> dict:
+#: Default off. ``TENNIS_S6_ABSTAINED_CONTACT_SCOPE=flight`` (cadence-l1like arm D 2026-10-27):
+#: an ordinary-scope packet whose labelled sequence has two or more bounces between two
+#: consecutive contacts cannot be one whole-point scene (``prepare_attempt`` admits 0/1 bounce
+#: before a contact) and the whole attempt raised. The usual cause is a contact the labeller
+#: abstained on: the labelled packet keeps only confirmed rows, so the two flights around the
+#: abstained contact merge into one span holding both flights' bounces. With ``flight`` the
+#: attempt is viewed as a component inventory (``as_unresolved_source``) so only the merged
+#: span is held (``unsupported_multiple_ground_events``) and every other flight still fits and
+#: faces every gate. No contact is added and no label is edited.
+ABSTAINED_CONTACT_SCOPE_ENV = "TENNIS_S6_ABSTAINED_CONTACT_SCOPE"
+ABSTAINED_CONTACT_SCOPE_OFF = "off"
+ABSTAINED_CONTACT_SCOPE_FLIGHT = "flight"
+ABSTAINED_CONTACT_SCOPE_MODES = (ABSTAINED_CONTACT_SCOPE_OFF, ABSTAINED_CONTACT_SCOPE_FLIGHT)
+ABSTAINED_CONTACT_SCOPE_FIELD = "abstained_contact_scope"
+INTERIOR_GROUNDS_REFUSAL = "interior_multiple_ground_span"
+
+
+def abstained_contact_scope_mode(environ=None) -> str:
+    """``flight`` when ``TENNIS_S6_ABSTAINED_CONTACT_SCOPE=flight``, else ``off``."""
+    value = (os.environ if environ is None else environ).get(
+        ABSTAINED_CONTACT_SCOPE_ENV, ABSTAINED_CONTACT_SCOPE_OFF
+    )
+    if value not in ABSTAINED_CONTACT_SCOPE_MODES:
+        raise ValueError(f"{ABSTAINED_CONTACT_SCOPE_ENV} must be off or flight, not {value!r}")
+    return value
+
+
+def interior_multiple_ground_spans(events: list[dict]) -> list[dict]:
+    """Contact-to-contact spans holding more than one bounce, by ``prepare_attempt``'s rule.
+
+    A bounce belongs to the span ``start < frame <= end`` exactly as the whole-point scene
+    partitions it; such a span is refused there for the whole attempt.
+    """
+    contacts = sorted(float(e["frame"]) for e in events if e["event_type"] == "contact")
+    bounces = sorted(float(e["frame"]) for e in events if e["event_type"] == "bounce")
+    spans = []
+    for index, (start, end) in enumerate(zip(contacts, contacts[1:])):
+        inside = [frame for frame in bounces if start < frame <= end]
+        if len(inside) > 1:
+            spans.append(
+                dict(original_flight_index=index, start_frame=start, end_frame=end, bounces=inside)
+            )
+    return spans
+
+
+def as_unresolved_source(
+    packet: dict, contract_class: str | None = None, *, refusal: str = "attempt_seed_failure"
+) -> dict:
     """View an observed-ground unresolved-horizon packet as a component inventory.
 
-    Whole-point numerical seed death is the only caller. Ordinary searches and
-    already-unresolved inventories are unchanged. Missing cameras and poses are
-    not repaired here.
+    Whole-point numerical seed death is the default caller; ``refusal`` names an other
+    input-only reason (``INTERIOR_GROUNDS_REFUSAL``, default-off
+    TENNIS_S6_ABSTAINED_CONTACT_SCOPE=flight), and (``contract_class``, default-off
+    TENNIS_S6_CONTRACT_RECOVERY) a whole-attempt input-contract death. Ordinary searches and
+    already-unresolved inventories are unchanged. Missing cameras and poses are not repaired
+    here. A contract-recovery inventory is marked so that a resolved point ending
+    in its labels bounds the components (a declared source boundary) instead of vetoing them.
     """
     if len(packet.get("attempts", [])) != 1:
         raise ValueError("one original attempt packet required for component preparation")
@@ -669,11 +758,13 @@ def as_unresolved_source(packet: dict) -> dict:
         window,
         event_origin=scope.get("event_origin") or "label",
         boundaries=scope.get("unresolved_boundary_intervals") or [],
-        refusal="attempt_seed_failure",
+        refusal=refusal,
         segmentation_source=scope.get("segmentation_source"),
     )
     contract["observation_horizon"] = float(attempt["owner_end_frame"])
     attempt["observation_scope"] = contract
+    if contract_class is not None:
+        attempt[CONTRACT_RECOVERY_FIELD] = contract_class
     return result
 
 
@@ -763,6 +854,13 @@ def _court_metres(event: dict) -> tuple[float, float] | None:
     return x, y
 
 
+def singles_out_by_m(x: float, y: float) -> float:
+    """Distance outside the singles court in metres; negative inside."""
+    wide = abs(x - 0.5 * _COURT_WIDTH_M) - _SINGLES_HALF_WIDTH_M
+    deep = max(-y, y - _COURT_LENGTH_M)
+    return max(wide, deep)
+
+
 def out_bounce_call(events: list[dict], margin_m: float = OUT_BOUNCE_MARGIN_M) -> dict | None:
     """First supported bounce that is out by more than ``margin_m``, as a receipt.
 
@@ -774,6 +872,10 @@ def out_bounce_call(events: list[dict], margin_m: float = OUT_BOUNCE_MARGIN_M) -
     for event in sorted(events, key=lambda row: float(row["frame"])):
         if event.get("event_type") != "bounce" or not role.supported(event):
             continue
+        # Set only under TENNIS_S6_SECONDARY_GROUND_GUARD: a secondary detector's bounce
+        # never ends the point on its own court reading (auto_packet.guard_secondary_grounds).
+        if event.get("secondary_source_no_out_call"):
+            continue
         frame = float(event["frame"])
         if _event_phase(event) in _OUT_BOUNCE_PHASES:
             return dict(frame=frame, evidence="labelled_out_phase")
@@ -781,9 +883,7 @@ def out_bounce_call(events: list[dict], margin_m: float = OUT_BOUNCE_MARGIN_M) -
         if metres is None:
             continue
         x, y = metres
-        wide = abs(x - 0.5 * _COURT_WIDTH_M) - _SINGLES_HALF_WIDTH_M
-        deep = max(-y, y - _COURT_LENGTH_M)
-        distance = max(wide, deep)
+        distance = singles_out_by_m(x, y)
         if distance > margin_m:
             return dict(
                 frame=frame,
@@ -1027,16 +1127,52 @@ def _first_boundary(
     if rows:
         at_contact = [status for frame, status in rows if frame <= start]
         armed = bool(at_contact) and at_contact[-1] in _PLAY_CAMERA_STATUS
-        for frame, status in rows:
+        min_run = held_camera_min_run()
+        for index, (frame, status) in enumerate(rows):
             if frame <= start:
                 continue
             if status in _PLAY_CAMERA_STATUS:
                 armed = True
                 continue
             if armed and status in _HELD_CAMERA_STATUS:
+                # A real cut or held camera lasts; one unreliable camera frame inside a
+                # flight (an isolated fallback hold) is not a span limit.
+                run = rows[index : index + min_run]
+                if len(run) < min_run or any(s not in _HELD_CAMERA_STATUS for _, s in run):
+                    continue
                 offer(frame, "camera_cut" if status in {"cut", "camera_cut"} else "held_camera")
                 break
     return best
+
+
+def seed_failure_ending_boundary(source: dict) -> bool:
+    """Whether a resolved ending may bound the seed-failure component partition (default off).
+
+    ``TENNIS_S6_SEED_FAILURE_ENDING=boundary`` (al-loss-debug 2026-10-25): when the whole-point
+    search dies numerically (``whole_point_seed_fallback``) on a point whose labels carry a
+    resolved ending, the component fallback refused the whole point, and every sibling flight
+    was lost with the one that had no observation support. With the switch the ending only
+    closes the inventory, as a declared source boundary, so the other components still fit and
+    still face every gate. Ordinary (non seed-failure) preparation is unchanged.
+    """
+    mode = os.environ.get("TENNIS_S6_SEED_FAILURE_ENDING", "off")
+    if mode not in ("off", "boundary"):
+        raise ValueError("TENNIS_S6_SEED_FAILURE_ENDING must be off or boundary")
+    scope = source.get("observation_scope") or {}
+    return mode == "boundary" and scope.get("preceding_scope_refusal") == "attempt_seed_failure"
+
+
+def held_camera_min_run() -> int:
+    """Consecutive non-play camera rows a held-camera span limit needs (default 1: unchanged).
+
+    ``TENNIS_S6_HELD_CAMERA_MIN_RUN`` (al-loss-debug 2026-10-24): an isolated unreliable
+    camera frame inside a rally flight truncated the flight at that frame, and the
+    truncated flight then failed train/check coverage.
+    """
+    value = int(os.environ.get("TENNIS_S6_HELD_CAMERA_MIN_RUN", "1"))
+    if value < 1:
+        raise ValueError("TENNIS_S6_HELD_CAMERA_MIN_RUN must be >= 1")
+    return value
 
 
 def _event_scope(event: dict) -> str | None:
@@ -1475,6 +1611,46 @@ def _span_uses_confirmed_abstention(
     return False
 
 
+def span_terminal_continuity() -> bool:
+    """``TENNIS_S6_SPAN_TERMINAL_CONTINUITY`` (al-ceiling 2026-10-26, default ``off``).
+
+    ``on``: a span close (held camera, cut, point end) stops at the last sample of the ball's
+    continuous track after the contact instead of the last visible sample before the boundary.
+    The track breaks where native motion is impossible for the ball (a jump above the
+    terminal-context speed limit) or where it left the picture at the border before a gap. An
+    isolated detection after the ball exited (a close-up object, a ball kid) is then not the
+    flight's endpoint. ``off`` is unchanged.
+    """
+    value = os.environ.get("TENNIS_S6_SPAN_TERMINAL_CONTINUITY", "off")
+    if value not in ("on", "off"):
+        raise ValueError("TENNIS_S6_SPAN_TERMINAL_CONTINUITY must be on or off")
+    return value == "on"
+
+
+#: Visible samples the continuous track must keep after the contact for the cut to apply
+#: (the 10-frame medium directional window).
+SPAN_CONTINUITY_MIN_SAMPLES = 10
+
+
+def _continuous_track_end(source: dict, start: float, frame: float) -> tuple[float, dict] | None:
+    """Last sample of the continuous visible track in (start, frame), and the break, or None."""
+    from cv.pipeline import s6_terminal_context as terminal_context
+
+    fps = float(source.get("fps") or 25.0)
+    rows = _visible_tail(source, start, frame)
+    if len(rows) < 2:
+        return None
+    speed = terminal_context.JUMP_PIXELS_PER_SECOND_1920 / fps
+    gap = max(1, int(math.ceil(terminal_context.GAP_SECONDS * fps)))
+    for (f0, x0, y0), (f1, x1, y1) in zip(rows, rows[1:]):
+        elapsed = f1 - f0
+        if math.hypot(x1 - x0, y1 - y0) / elapsed > speed:
+            return f0, {"reason": "incompatible_native_motion", "before": f0, "after": f1}
+        if elapsed > gap and _on_image_border(x0, y0):
+            return f0, {"reason": "picture_exit_before_gap", "before": f0, "after": f1}
+    return None
+
+
 def _span_terminal(source: dict, contact: dict, boundary: tuple[float, str]) -> dict | None:
     """Close the flight at the boundary. The kind is the boundary, not a bounce."""
     start = float(contact["frame"])
@@ -1486,6 +1662,22 @@ def _span_terminal(source: dict, contact: dict, boundary: tuple[float, str]) -> 
         sample = float(row["frame"])
         if start < sample < float(frame) and (end is None or sample > end):
             end = sample
+    track_break = None
+    if end is not None and span_terminal_continuity():
+        cut = _continuous_track_end(source, start, float(frame))
+        # A continuous track shorter than one medium directional window is a stub, not a
+        # flight: keep the legacy close (the flight then stands or falls on its own rows).
+        kept = 0 if cut is None else len(_visible_tail(source, start, cut[0] + 0.5))
+        # A labelled bounce after the break shows the ball still in play there: the break is a
+        # tracking glitch, not the flight's end, so the legacy close stands.
+        dropped = cut is not None and any(
+            event["event_type"] == "bounce"
+            and role.supported(event)
+            and cut[0] < float(event["frame"]) <= end
+            for event in source["events"]
+        )
+        if cut is not None and cut[0] < end and kept >= SPAN_CONTINUITY_MIN_SAMPLES and not dropped:
+            end, track_break = cut
     if end is None:
         end = float(frame) - 1.0
     if not math.isfinite(end) or end <= start:
@@ -1506,6 +1698,7 @@ def _span_terminal(source: dict, contact: dict, boundary: tuple[float, str]) -> 
         bounce_frames=bounces,
         partial_flight=True,
         boundary_frame=float(frame),
+        **({"continuous_track_break": track_break} if track_break is not None else {}),
     )
 
 
@@ -1644,6 +1837,76 @@ def split_component(
     return component | {"component_sha256": record_hash(component)}
 
 
+def stitch_component(plan: dict, first: int, last: int) -> dict:
+    """Adjacent prepared components ``first..last`` as ONE component (one connected fit).
+
+    The frozen maximal plan is not rewritten. Each joint must be a shared original
+    contact: the earlier member closes on it and the later member opens on it, with no
+    unresolved slot between. The stitch keeps the first member's origin role and the last
+    member's right boundary (its ball-track terminal, when it has one). Nothing is added:
+    the events are exactly the members' original events.
+    """
+    if plan.get("schema") != SCHEMA or plan.get("mode") != MODE:
+        raise ValueError("explicit supported contact component plan required")
+    components = plan["components"]
+    if not (type(first) is int and type(last) is int and 0 <= first < last < len(components)):
+        raise ValueError("stitch needs at least two prepared component indices in order")
+    members = components[first : last + 1]
+    for a, b in zip(members, members[1:]):
+        if (
+            a["right_boundary_kind"] != "original_contact"
+            or a.get(TERMINAL_TRACK_FIELD)
+            or a["original_contact_indices"][-1] != b["original_contact_indices"][0]
+            or float(a["end_frame"]) != float(b["start_frame"])
+        ):
+            raise ValueError("stitched components must share an original contact joint")
+    flights = [i for m in members for i in m["original_flight_indices"]]
+    if flights != list(range(flights[0], flights[-1] + 1)):
+        raise ValueError("stitched components must cover consecutive original flights")
+    head, tail = members[0], members[-1]
+    contacts = list(head["original_contact_indices"])
+    for m in members[1:]:
+        contacts.extend(m["original_contact_indices"][1:])
+    event_indices = sorted({i for m in members for i in m["original_event_indices"]})
+    original_events = plan["original_events"]
+    # Declared, never left implicit: the stitch IS the original source exactly when it covers
+    # every original slot and the plan holds no unresolved slot.
+    covers_source = flights == list(range(plan["original_slot_count"])) and not plan.get(
+        "unresolved_original_slot_indices"
+    )
+    component = dict(
+        component_index=first,
+        original_flight_indices=flights,
+        original_contact_indices=contacts,
+        first_contact_role=head["first_contact_role"],
+        first_contact_role_evidence=deepcopy(head["first_contact_role_evidence"]),
+        left_contact_supported_native_frames=list(head["left_contact_supported_native_frames"]),
+        right_boundary_kind=tail["right_boundary_kind"],
+        right_boundary_membership="half_open_original_interior",
+        complete_original_source=covers_source,
+        physical_ending=None,
+        continuity_with_other_components=False,
+        **(
+            {
+                "endpoint_semantics": tail["endpoint_semantics"],
+                TERMINAL_TRACK_FIELD: deepcopy(tail[TERMINAL_TRACK_FIELD]),
+            }
+            if tail.get(TERMINAL_TRACK_FIELD)
+            else {}
+        ),
+        right_contact_supported_native_frames=list(
+            tail.get("right_contact_supported_native_frames") or []
+        ),
+        start_frame=head["start_frame"],
+        end_frame=tail["end_frame"],
+        original_event_indices=event_indices,
+        events=[deepcopy(original_events[index]) for index in event_indices],
+        local_to_original=dict(flights=flights, contacts=contacts, events=event_indices),
+        stitch_component_indices=list(range(first, last + 1)),
+    )
+    return component | {"component_sha256": record_hash(component)}
+
+
 def prepare(
     packet: dict,
     labels: dict,
@@ -1661,6 +1924,7 @@ def prepare(
     boundary_endings: str = BOUNDARY_ENDINGS_OFF,
     ambiguous_interior_ground: str = AMBIGUOUS_GROUND_OFF,
     net_stop_tail: str = NET_STOP_TAIL_OFF,
+    out_bounce_agreement: str | None = None,
 ) -> dict:
     """Freeze maximal eligible adjacent spans and every omitted original slot.
 
@@ -1688,6 +1952,8 @@ def prepare(
     ``out_bounce_ending="on"`` ends live play at the first bounce read outside
     the singles court by more than ``OUT_BOUNCE_MARGIN_M``: a contact after it
     opens no flight. The flight that owns the out bounce is unchanged.
+    ``out_bounce_agreement="fitted_bounce"`` (default: the environment switch)
+    records that call but refuses no origin for it; see ``OUT_AGREEMENT_ENV``.
     ``boundary_endings="on"`` closes a still-held flight before its first
     labelled boundary row (or at a net stop that row names), and keeps a few
     samples after a dead-ball bounce. Default ``off`` leaves plans unchanged.
@@ -1715,6 +1981,10 @@ def prepare(
         raise ValueError("explicit ambiguous interior ground mode required")
     if net_stop_tail not in NET_STOP_TAIL_MODES:
         raise ValueError("explicit net-stop tail mode required")
+    if out_bounce_agreement is None:
+        out_bounce_agreement = out_agreement_mode()
+    if out_bounce_agreement not in OUT_AGREEMENT_MODES:
+        raise ValueError("explicit out-bounce agreement mode required")
     if mode == DEFAULT_MODE:
         return dict(schema=SCHEMA, mode=mode, status="policy_disabled")
     if type(observation_fallback) is not bool:
@@ -1738,7 +2008,12 @@ def prepare(
     out_call = (
         out_bounce_call(source["events"]) if out_bounce_ending == OUT_BOUNCE_ENDING_ON else None
     )
-    dead = [out_call is not None and float(e["frame"]) > float(out_call["frame"]) for e in contacts]
+    # Under agreement the raw call waits for the fit: no origin is refused here.
+    deferred = out_call is not None and out_bounce_agreement == OUT_AGREEMENT_FITTED
+    dead = [
+        out_call is not None and not deferred and float(e["frame"]) > float(out_call["frame"])
+        for e in contacts
+    ]
     barriers = _barriers(source, labels)
     endpoint_frames = [
         sorted(f for f in visible if e["frame_interval"][0] <= f <= e["frame_interval"][1])
@@ -2137,6 +2412,12 @@ def prepare(
             else {}
         ),
         **(
+            {OUT_AGREEMENT_FIELD: out_bounce_agreement}
+            if out_bounce_ending != OUT_BOUNCE_ENDING_OFF
+            and out_bounce_agreement != OUT_AGREEMENT_OFF
+            else {}
+        ),
+        **(
             {BOUNDARY_ENDINGS_FIELD: boundary_endings}
             if boundary_endings != BOUNDARY_ENDINGS_OFF
             else {}
@@ -2202,6 +2483,7 @@ def validate(
     boundary_endings: str | None = None,
     ambiguous_interior_ground: str | None = None,
     net_stop_tail: str | None = None,
+    out_bounce_agreement: str | None = None,
 ) -> dict:
     """Recompute the entire input-only decision, including maximality and gaps.
 
@@ -2229,6 +2511,8 @@ def validate(
         ambiguous_interior_ground = plan.get(AMBIGUOUS_GROUND_FIELD, AMBIGUOUS_GROUND_OFF)
     if net_stop_tail is None:
         net_stop_tail = plan.get(NET_STOP_TAIL_FIELD, NET_STOP_TAIL_OFF)
+    if out_bounce_agreement is None:
+        out_bounce_agreement = plan.get(OUT_AGREEMENT_FIELD, OUT_AGREEMENT_OFF)
     if (plan["mode"], plan["observation_partition"], plan["observation_fallback"]) != (
         mode,
         observation_partition,
@@ -2251,6 +2535,7 @@ def validate(
         boundary_endings=boundary_endings,
         ambiguous_interior_ground=ambiguous_interior_ground,
         net_stop_tail=net_stop_tail,
+        out_bounce_agreement=out_bounce_agreement,
     )
     if plan != expected:
         raise ValueError("contact components differ from original source preparation")

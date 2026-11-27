@@ -64,6 +64,9 @@ def net_source_is_tape_top(source: str) -> bool:
         "observed_connected_tape_top_envelope",
         "observed_connected_tape_pixels_top",
         "observed_for_residual_only",
+        TAPE_PROFILE_SOURCE,
+        TAPE_EXTENT_SOURCE,
+        TAPE_VERIFY_SOURCE,
     }
 
 
@@ -315,6 +318,8 @@ def measure_net_band(
     prefer_top_envelope: bool = True,
     support: str = NET_SUPPORT,
     tape_measurement: str = "hough_top",
+    tape_extent: bool = False,
+    extent_evidence: dict | None = None,
 ):
     """Measure visible net-top samples and map them to physical net coordinates.
 
@@ -379,6 +384,16 @@ def measure_net_band(
                 distances.append(abs(mean_y - (start[1] + ratio * (end[1] - start[1]))))
             return min(distances)
 
+        if tape_extent:
+            # Default-off (TENNIS_CAMERA_NET_TAPE_EXTENT): a tape that projects onto a service
+            # line is measured beyond the service line's ends instead of being rejected.
+            beyond = measure_tape_beyond_service_line(
+                img, H, tape_candidates, support=support, evidence=extent_evidence
+            )
+            if beyond is not None:
+                if extent_evidence is not None:
+                    extent_evidence["used"] = True
+                return beyond
         # Reject known painted court lines before selecting the upper edge of the net mesh.
         tape_candidates = [
             candidate
@@ -530,6 +545,860 @@ def measure_net_band(
     return out if len(out) >= 2 else None
 
 
+#: Model-shaped tape search (camera-washington-20261102). At Washington (a low main camera) the
+#: far service line projects onto the net tape, so ``measure_net_band``'s service-line rejection
+#: removes the real tape's Hough segments and the group left is net-mesh diagonals: a slanted
+#: cord, refused on net residual. Here the tape top is searched as ONE curve of the physical
+#: cord's shape: at each court x along the net its height above the projected net ground line is
+#: ``k * (1 + t * u) * s(x) * z(x)``, where ``s`` is the local horizontal image scale (px/m)
+#: along the net, ``z`` the regulation cord height, ``u`` in [-1, 1] across the court and ``k``
+#: the vertical-to-horizontal scale ratio. A curve scores the median, over every visible column,
+#: of a thin-bright-band response (the tape: brighter than both the scene above and the mesh
+#: below) near its row; a mesh diagonal covers only part of the span along that shape, a long
+#: one-sided edge (a wall base) has no darker side below, and a service line stops at the singles
+#: lines, so the curve must also be supported in the doubles alleys.
+TAPE_PROFILE_SOURCE = "observed_tape_profile_top"
+TAPE_PROFILE_HEIGHT_FRACTION = (0.02, 0.15)  # centre tape height above ground, of image height
+TAPE_PROFILE_TILT = np.linspace(-0.15, 0.15, 31)
+TAPE_PROFILE_BAND_FRACTION = 0.055  # tape thickness over the centre net height (5 cm / 91.4 cm)
+TAPE_PROFILE_BAND_PX = (2, 8)  # tape thickness bounds in px
+TAPE_PROFILE_SLACK_PX = 2  # the located curve may miss the real edge by this much per column
+TAPE_PROFILE_MIN_EDGE = 12.0  # band response (grey levels) of a supported column
+TAPE_PROFILE_MIN_SUPPORT = 0.6  # share of visible columns supported, overall and in the alleys
+TAPE_PROFILE_MIN_VISIBLE = 0.35  # share of the court width at the net inside the picture
+TAPE_PROFILE_MIN_SAMPLES = 6  # of the nine samples, each the median of its supported columns
+
+
+def tape_band_response(gray: np.ndarray, band: int, *, one_sided: bool = False) -> np.ndarray:
+    """Per pixel: mean of rows y+1..y+band minus the brighter of the ``band`` rows above y+1 and
+    the ``band`` rows below the band (a bright band whose top edge is at row y). ``one_sided``
+    compares with the rows above only (the top edge itself, whatever the band's thickness)."""
+    height = gray.shape[0]
+    box = cv2.blur(gray, (1, band), anchor=(0, 0))  # mean of rows y..y+band-1
+    out = np.full_like(gray, -255.0)
+    lo, hi = band + 1, height - 2 * band - 1
+    inside = box[lo + 1 : hi + 1]
+    above = box[lo - band : hi - band]
+    below = box[lo + band + 1 : hi + band + 1]
+    out[lo:hi] = inside - (above if one_sided else np.maximum(above, below))
+    return out
+
+
+def measure_net_band_profile(
+    img: np.ndarray,
+    H: np.ndarray,
+    *,
+    support: str = NET_SUPPORT,
+    evidence: dict | None = None,
+    span: tuple[float, float] = (0.0, COURT_W),
+):
+    """Measure the tape top with a cord-shaped search across the whole net (no Hough grouping).
+
+    ``H`` maps court to image. Two steps:
+
+    1. Locate: among curves of the physical cord's shape (see the constants above), the one whose
+       columns best show a thin bright band (the tape) within ``TAPE_PROFILE_SLACK_PX`` rows, by
+       the median over all visible columns. It must be supported across the court and in the
+       doubles alleys, where a far service line that projects onto the tape (a low camera,
+       Washington) does not continue.
+    2. Measure: in each supported column the strongest top edge within the slack of the curve;
+       each of nine samples across the visible doubles width is the median of its supported
+       columns, so the samples are measured pixels, not the model curve.
+
+    Returns ``measure_net_band``'s format ``(court_x, net_height_m, image_x, ground_y, top_y)``
+    or None. ``evidence`` (optional dict) receives the scores.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    height, width = gray.shape
+    court_x = np.linspace(span[0], span[1], 161)
+    ground = cv2.perspectiveTransform(
+        np.float32([np.c_[court_x, np.full_like(court_x, NET_Y)]]), np.asarray(H, float)
+    )[0].astype(float)
+    if not np.isfinite(ground).all():
+        return None
+    inside = (ground[:, 0] >= 10) & (ground[:, 0] < width - 10) & (ground[:, 1] < height)
+    if inside.mean() < TAPE_PROFILE_MIN_VISIBLE:
+        return None
+    scale = np.linalg.norm(np.gradient(ground, court_x, axis=0), axis=1)
+    cord = np.asarray([net_height_at_x(float(x), support) for x in court_x])
+    unit = scale * cord  # tape height in px per unit k
+    centre = len(court_x) // 2
+    low, high = (fraction * height for fraction in TAPE_PROFILE_HEIGHT_FRACTION)
+    heights = np.arange(math.floor(low), math.ceil(high) + 1, 1.0)
+    ks = heights / max(unit[centre], 1e-6)
+    u = (court_x - COURT_W / 2.0) / (COURT_W / 2.0)
+    xs = np.round(ground[inside, 0]).astype(int)
+    alley = ((court_x < SINGLES_INSET) | (court_x > COURT_W - SINGLES_INSET))[inside]
+    rows = (
+        ground[None, None, inside, 1]
+        - ks[:, None, None]
+        * (1.0 + TAPE_PROFILE_TILT[None, :, None] * u[None, None, inside])
+        * unit[None, None, inside]
+    )
+    slack = np.ones((2 * TAPE_PROFILE_SLACK_PX + 1, 1), np.uint8)
+    responses = {
+        band: tape_band_response(gray, band)
+        for band in range(TAPE_PROFILE_BAND_PX[0], TAPE_PROFILE_BAND_PX[1] + 1)
+    }
+    loose = {band: cv2.dilate(response, slack) for band, response in responses.items()}
+    band_of_height = np.clip(
+        np.round(TAPE_PROFILE_BAND_FRACTION * heights), *TAPE_PROFILE_BAND_PX
+    ).astype(int)
+    yi = np.round(rows).astype(int)
+    margin = 2 * TAPE_PROFILE_BAND_PX[1] + 2 + TAPE_PROFILE_SLACK_PX
+    valid = (yi >= margin) & (yi < height - margin)
+    values = np.stack(
+        [
+            loose[int(band_of_height[index])][np.clip(yi[index], 0, height - 1), xs[None, :]]
+            for index in range(len(heights))
+        ]
+    )
+    values = np.where(valid, values, -255.0)
+    score = np.minimum(
+        np.median(values, axis=2),
+        np.median(values[..., alley], axis=2) if alley.any() else -255.0,
+    )
+    best_k, best_t = np.unravel_index(int(np.argmax(score)), score.shape)
+    best = float(score[best_k, best_t])
+    supported = values[best_k, best_t] >= TAPE_PROFILE_MIN_EDGE
+    support_all = float(np.mean(supported))
+    support_alley = float(np.mean(supported[alley])) if alley.any() else 0.0
+    found = {
+        "edge_median": round(best, 2),
+        "support": round(support_all, 3),
+        "alley_support": round(support_alley, 3),
+        "centre_height_px": float(heights[best_k]),
+        "tilt": round(float(TAPE_PROFILE_TILT[best_t]), 3),
+    }
+    if evidence is not None:
+        evidence.update(found)
+    if best < TAPE_PROFILE_MIN_EDGE or min(support_all, support_alley) < TAPE_PROFILE_MIN_SUPPORT:
+        return None
+    # Measure: the strongest top edge within the slack of the located curve, in each column
+    # whose band response supports the curve.
+    raw = tape_band_response(gray, int(band_of_height[best_k]), one_sided=True)
+    located = yi[best_k, best_t]
+    offsets = np.arange(-TAPE_PROFILE_SLACK_PX, TAPE_PROFILE_SLACK_PX + 1)
+    window = raw[np.clip(located[None, :] + offsets[:, None], 0, height - 1), xs[None, :]]
+    # Row y is the last row above the band; the tape's top boundary lies between y and y + 1.
+    measured = located + offsets[np.argmax(window, axis=0)] + 0.5
+    column_ok = values[best_k, best_t] >= TAPE_PROFILE_MIN_EDGE
+    visible_x = court_x[inside]
+    ground_inside = ground[inside]
+    edges = np.linspace(visible_x[0], visible_x[-1], 10)
+    observations = []
+    for left_edge, right_edge in zip(edges[:-1], edges[1:], strict=True):
+        members = (visible_x >= left_edge) & (visible_x <= right_edge) & column_ok
+        span = (visible_x >= left_edge) & (visible_x <= right_edge)
+        if members.sum() < max(2, 0.5 * span.sum()):
+            continue
+        x = float(np.median(visible_x[members]))
+        observations.append(
+            (
+                x,
+                net_height_at_x(x, support),
+                float(np.interp(x, visible_x, ground_inside[:, 0])),
+                float(np.interp(x, visible_x, ground_inside[:, 1])),
+                float(np.median(measured[members])),
+            )
+        )
+    if evidence is not None:
+        evidence["samples"] = len(observations)
+    return observations if len(observations) >= TAPE_PROFILE_MIN_SAMPLES else None
+
+
+#: Rescue route (``TENNIS_CAMERA_TAPE_RESCUE=off|profile``, default ``off``). With ``profile``, a
+#: point that the ordinary Hough route leaves without a direct camera (no observation, no focal,
+#: or refused by the direct qualification) is measured once more with
+#: :func:`measure_net_band_profile` on the same anchor frame. The net alone constrains focal
+#: weakly (a 1 px tape bias moves the net-solved focal several-fold; a first version that solved
+#: focal from the profile tape accepted 10 m cameras whose 2 m poles drew 1.5x a player's height),
+#: so the rescued camera takes its focal from the ground homography's own square-pixel
+#: self-calibration (:func:`intrinsic_projection_from_ground`) and the measured tape is an
+#: independent witness: the camera is accepted only if the tape reprojects within the unchanged
+#: direct-camera net residual (8 px), the ground checks pass, and the implied camera distance is
+#: plausible (:func:`focal_geometry_check`, whatever ``TENNIS_CAMERA_FOCAL_CHECK`` says). It never
+#: touches a point the Hough route already qualifies.
+TAPE_RESCUE_ENV = "TENNIS_CAMERA_TAPE_RESCUE"
+TAPE_RESCUE_MODES = ("off", "profile", "witnessed")
+
+
+def tape_rescue_mode() -> str:
+    mode = os.environ.get(TAPE_RESCUE_ENV, "off").strip().lower() or "off"
+    if mode not in TAPE_RESCUE_MODES:
+        raise ValueError(f"{TAPE_RESCUE_ENV} must be one of {TAPE_RESCUE_MODES}, not {mode!r}")
+    return mode
+
+
+def rescue_projection_from_tape_profile(
+    image: np.ndarray,
+    homography: np.ndarray,
+    *,
+    w: int,
+    h: int,
+    support: str = NET_SUPPORT,
+) -> tuple[np.ndarray | None, list | None, dict]:
+    """Rescue route for one point: (projection or None, observations, evidence)."""
+    profile: dict = {}
+    observations = measure_net_band_profile(image, homography, support=support, evidence=profile)
+    evidence: dict = {"profile": profile}
+    if observations is None:
+        return None, None, {**evidence, "reason": "no_profile_tape"}
+    solved = intrinsic_projection_from_ground(homography, w=w, h=h)
+    if solved is None:
+        return None, observations, {**evidence, "reason": "no_homography_focal"}
+    projection, focal = solved
+    check = focal_geometry_check(homography, focal)
+    evidence["focal_px"] = float(focal)
+    evidence["focal_check"] = check
+    if not check["plausible"]:
+        return None, observations, {**evidence, "reason": "focal_implausible"}
+    ground_residual, net_residual = calibration_residuals(
+        projection, homography, observations, support
+    )
+    consistency = net_reprojection_check(projection, homography)
+    evidence.update(
+        {
+            "ground_residual_px": float(ground_residual),
+            "net_residual_px": float(net_residual) if np.isfinite(net_residual) else None,
+            "ground_check_px": float(consistency["ground_err_px"]),
+            "minimum_net_height_px": float(min(consistency["net_px"])),
+        }
+    )
+    accepted = (
+        consistency["ground_err_px"] <= 0.5
+        and ground_residual <= 0.5
+        and np.isfinite(net_residual)
+        and net_residual <= 8.0
+        and min(consistency["net_px"]) >= 3
+    )
+    evidence["reason"] = "direct" if accepted else "tape_witness_rejected"
+    return (projection if accepted else None), observations, evidence
+
+
+# ``TENNIS_CAMERA_TAPE_RESCUE=witnessed`` (camera-anchor-witness-20261102): ``profile`` plus two
+# checks on the rescue's own anchor frame, both independent of the court solver and of the
+# rescue's nine tape samples. camera-washington's blind read found rescued cameras wrong mostly
+# because the anchor sat a few px to one band off the paint (the Hough refusal used to hide weak
+# anchors) or the cord left the tape at one end (the 8 px RMS tolerates it). Pre-registration:
+# cv/experiments/camera_anchor_witness/PREREG.md; thresholds set on development cases only.
+#: Eight painted ground lines (court metres). The net is excluded, and so is the far service line:
+#: at a low camera it projects onto the net tape (Washington), so its peak is the tape.
+WITNESS_LINES_M = (
+    ("near_baseline", (0.0, 0.0), (COURT_W, 0.0)),
+    ("far_baseline", (0.0, COURT_L), (COURT_W, COURT_L)),
+    ("left_doubles", (0.0, 0.0), (0.0, COURT_L)),
+    ("right_doubles", (COURT_W, 0.0), (COURT_W, COURT_L)),
+    ("left_singles", (SINGLES_INSET, 0.0), (SINGLES_INSET, COURT_L)),
+    ("right_singles", (COURT_W - SINGLES_INSET, 0.0), (COURT_W - SINGLES_INSET, COURT_L)),
+    ("near_service", (SINGLES_INSET, NET_Y - 6.40), (COURT_W - SINGLES_INSET, NET_Y - 6.40)),
+    ("centre_service", (COURT_W / 2, NET_Y - 6.40), (COURT_W / 2, NET_Y + 6.40)),
+)
+WITNESS_LINE_SAMPLES = 32
+WITNESS_REACH_PX = 12.0  # paint search half-width at 1080 rows
+WITNESS_RESPONSE_MIN = 12.0  # camera_alignment_audit.RESP_MIN
+WITNESS_HALF_SUPPORT = 0.5
+WITNESS_MIN_HALVES = 8
+WITNESS_CORD_REACH_PX = 6.0  # cord-end tape search half-width at 1080 rows
+WITNESS_CORD_SUPPORT = 0.4
+WITNESS_CORD_ENDS_M = ((0.0, 2.74), (COURT_W - 2.74, COURT_W))
+#: Frozen on development cases (PREREG threshold rule; FROZEN.json in the lane's artifacts).
+WITNESS_ANCHOR_STATISTIC = "half"
+WITNESS_ANCHOR_MAX_PX = 3.5
+WITNESS_CORD_MAX_PX = 4.5
+
+
+def painted_line_response(image: np.ndarray) -> np.ndarray:
+    """White top-hat gated by low saturation (same as ``camera_alignment_audit.line_response``;
+    the structuring element scales with picture height, 15 px at 1080)."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    k = max(5, int(round(15 * image.shape[0] / 1080)))
+    response = cv2.morphologyEx(
+        gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    ).astype(np.float32)
+    response[hsv[..., 1] > 110] = 0.0
+    return cv2.GaussianBlur(response, (0, 0), 1.2)
+
+
+def _profile_peak(values: np.ndarray, offsets: np.ndarray, minimum: float) -> float | None:
+    j = int(np.argmax(values))
+    if values[j] < minimum:
+        return None
+    shift = 0.0
+    if 0 < j < len(values) - 1:
+        denom = values[j - 1] - 2 * values[j] + values[j + 1]
+        if abs(denom) > 1e-6:
+            shift = float(np.clip(0.5 * (values[j - 1] - values[j + 1]) / denom, -0.5, 0.5))
+    return float(offsets[j] + shift * (offsets[1] - offsets[0]))
+
+
+def anchor_paint_residual(image: np.ndarray, homography: np.ndarray) -> dict:
+    """Per painted ground line half: median signed offset (px at 1080 rows) from the model line
+    to the strongest painted-line response within ``WITNESS_REACH_PX`` along its normal.
+
+    ``homography`` maps court -> image. Returns the per-half offsets, ``half`` (max |offset| over
+    measured halves), ``line`` (same over whole lines) and ``measured_halves``.
+    """
+    height, width = image.shape[:2]
+    scale = height / 1080.0
+    response = painted_line_response(image)
+    reach = WITNESS_REACH_PX * scale
+    offsets = np.arange(-math.ceil(reach), math.ceil(reach) + 1, 1.0)
+    margin = 10.0
+    homography = np.asarray(homography, float)
+    halves: dict[str, float | None] = {}
+    lines: dict[str, float | None] = {}
+    for name, a, b in WITNESS_LINES_M:
+        t = np.linspace(0.0, 1.0, WITNESS_LINE_SAMPLES)
+        court = np.c_[a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+        pixels = cv2.perspectiveTransform(np.float32([court]), homography)[0].astype(float)
+        found: list[list[float]] = [[], []]
+        seen = [0, 0]
+        for i in range(len(pixels)):
+            p = pixels[i]
+            tangent = pixels[min(i + 1, len(pixels) - 1)] - pixels[max(i - 1, 0)]
+            norm = float(np.hypot(*tangent))
+            if not np.isfinite(p).all() or norm < 1e-6:
+                continue
+            normal = np.array([-tangent[1], tangent[0]]) / norm
+            ends = p[None, :] + np.array([[-reach], [reach]]) * normal[None, :]
+            if not (
+                (ends[:, 0] >= margin).all()
+                and (ends[:, 0] < width - margin).all()
+                and (ends[:, 1] >= margin).all()
+                and (ends[:, 1] < height - margin).all()
+            ):
+                continue
+            half = 0 if i < len(pixels) // 2 else 1
+            seen[half] += 1
+            xs = (p[0] + offsets * normal[0]).astype(np.float32)
+            ys = (p[1] + offsets * normal[1]).astype(np.float32)
+            values = cv2.remap(
+                response, xs[None, :], ys[None, :], cv2.INTER_LINEAR, borderValue=0.0
+            )[0]
+            peak = _profile_peak(values, offsets, WITNESS_RESPONSE_MIN)
+            if peak is not None:
+                found[half].append(peak / scale)
+        for half in (0, 1):
+            ok = seen[half] and len(found[half]) >= WITNESS_HALF_SUPPORT * seen[half]
+            halves[f"{name}:{half}"] = float(np.median(found[half])) if ok and found[half] else None
+        both = found[0] + found[1]
+        lines[name] = (
+            float(np.median(both))
+            if sum(seen) and len(both) >= WITNESS_HALF_SUPPORT * sum(seen)
+            else None
+        )
+    measured = [abs(v) for v in halves.values() if v is not None]
+    measured_lines = [abs(v) for v in lines.values() if v is not None]
+    return {
+        "halves": {k: (None if v is None else round(v, 2)) for k, v in halves.items()},
+        "lines": {k: (None if v is None else round(v, 2)) for k, v in lines.items()},
+        "measured_halves": len(measured),
+        "half": round(max(measured), 2) if measured else None,
+        "line": round(max(measured_lines), 2) if measured_lines else None,
+    }
+
+
+def cord_end_offsets(image: np.ndarray, P: np.ndarray, support: str = NET_SUPPORT) -> dict:
+    """Signed offset (px at 1080 rows) from the projected cord to the tape's top edge in each
+    outer quarter of the net, searched ``WITNESS_CORD_REACH_PX`` around the cord per column with
+    :func:`tape_band_response`; ``None`` for an end in the picture without enough support,
+    ``"outside"`` for an end not in the picture."""
+    height, width = image.shape[:2]
+    scale = height / 1080.0
+    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32), (3, 3), 0)
+    centre = project(
+        P,
+        [[COURT_W / 2, NET_Y, 0.0], [COURT_W / 2, NET_Y, net_height_at_x(COURT_W / 2, support)]],
+    )
+    centre_px = float(abs(centre[0, 1] - centre[1, 1]))
+    band = int(np.clip(round(TAPE_PROFILE_BAND_FRACTION * centre_px), *TAPE_PROFILE_BAND_PX))
+    response = tape_band_response(gray, band)
+    reach = int(math.ceil(WITNESS_CORD_REACH_PX * scale))
+    out: dict = {"band_px": band}
+    for side, (lo, hi) in zip(("left", "right"), WITNESS_CORD_ENDS_M, strict=True):
+        court_x = np.linspace(lo, hi, 80)
+        cord = project(
+            P,
+            np.c_[
+                court_x,
+                np.full_like(court_x, NET_Y),
+                [net_height_at_x(float(x), support) for x in court_x],
+            ],
+        )
+        order = np.argsort(cord[:, 0])
+        cord = cord[order]
+        columns = np.arange(math.ceil(cord[0, 0]), math.floor(cord[-1, 0]) + 1)
+        columns = columns[(columns >= 10) & (columns < width - 10)]
+        if not len(columns):
+            out[side] = "outside"
+            continue
+        rows = np.interp(columns, cord[:, 0], cord[:, 1])
+        inside = (rows - reach - 1 >= 2 * band + 2) & (rows + reach + 1 < height - 2 * band - 2)
+        if inside.mean() < 0.5:
+            out[side] = "outside"
+            continue
+        columns, rows = columns[inside], rows[inside]
+        found = []
+        for x, y in zip(columns, rows, strict=True):
+            # row r scores a band whose top boundary is at r + 0.5
+            candidates = np.arange(int(round(y - 0.5)) - reach, int(round(y - 0.5)) + reach + 1)
+            values = response[candidates, int(x)]
+            j = int(np.argmax(values))
+            if values[j] >= TAPE_PROFILE_MIN_EDGE:
+                found.append(candidates[j] + 0.5 - y)
+        out[f"{side}_support"] = round(len(found) / len(columns), 3)
+        out[side] = (
+            round(float(np.median(found)) / scale, 2)
+            if len(found) >= WITNESS_CORD_SUPPORT * len(columns)
+            else None
+        )
+    return out
+
+
+def rescue_witness(
+    image: np.ndarray,
+    homography: np.ndarray,
+    P: np.ndarray,
+    *,
+    support: str = NET_SUPPORT,
+    anchor_max_px: float | None = None,
+    cord_max_px: float | None = None,
+    statistic: str | None = None,
+) -> tuple[bool, dict]:
+    """The ``witnessed`` checks for one rescued camera: (passed, evidence)."""
+    anchor_max_px = WITNESS_ANCHOR_MAX_PX if anchor_max_px is None else anchor_max_px
+    cord_max_px = WITNESS_CORD_MAX_PX if cord_max_px is None else cord_max_px
+    statistic = WITNESS_ANCHOR_STATISTIC if statistic is None else statistic
+    anchor = anchor_paint_residual(image, homography)
+    cord = cord_end_offsets(image, P, support)
+    value = anchor[statistic]
+    anchor_ok = (
+        anchor["measured_halves"] >= WITNESS_MIN_HALVES
+        and value is not None
+        and value <= anchor_max_px
+    )
+    ends = [cord[side] for side in ("left", "right") if cord[side] != "outside"]
+    cord_ok = bool(ends) and all(e is not None and abs(e) <= cord_max_px for e in ends)
+    reason = (
+        "passed" if anchor_ok and cord_ok else ("anchor_paint" if not anchor_ok else "cord_end")
+    )
+    return anchor_ok and cord_ok, {
+        "anchor": anchor,
+        "cord": cord,
+        "thresholds": {"statistic": statistic, "anchor_px": anchor_max_px, "cord_px": cord_max_px},
+        "reason": reason,
+    }
+
+
+#: RESEARCH-ONLY (camera-collapse reopen R1, 2026-11-11): the kept rescue route is
+#: ``TENNIS_CAMERA_TAPE_RESCUE=witnessed``. This switch (and ``TENNIS_CAMERA_NET_TAPE_WITNESS``)
+#: is not equivalent to it (different points rescued on Swiatek-Inglis, Shelton-Humbert,
+#: Nakashima-Bautista Agut) and carries no downstream evidence; do not put it in a run pin.
+#:
+#: ``TENNIS_CAMERA_NET_TAPE_EXTENT=off|on|verify|extent_verify`` (camera-collapse-20261111,
+#: default ``off``; flags-closeout REPORT_R2 §4 items 1-2). In a high camera far behind the
+#: baseline the net tape projects onto the far service line, so ``measure_net_band``'s
+#: painted-line rejection deletes the real tape and the back wall / far baseline is measured
+#: instead (Moutet-Hijikata, Starodubtseva-Frech; 11 of 12 sampled fallback-heavy matches).
+#:
+#: ``on`` (item 1, *extent*): a near-service-line Hough candidate is kept when it runs past the
+#: service line's image ends (the tape runs post to post, 12.8 m; the service line stops at the
+#: singles lines, 8.23 m) and lies near the tape the ground-homography intrinsic camera predicts.
+#: The tape is then measured only in the columns beyond the service line's ends, and those
+#: samples witness the intrinsic camera through the unchanged direct gate (net residual <= 8 px,
+#: plus a plausible camera distance). ``extent_solve`` solves focal from the samples instead
+#: (R2's literal wording; ill-conditioned in these views, kept for comparison).
+#: ``verify`` (item 2): a point the Hough route leaves without a direct camera takes the
+#: intrinsic-ground camera when its projected cord lands on an observed tape edge within the
+#: direct gate (8 px) over most of the visible net and of its alleys, its distance is plausible
+#: and it reprojects within 8 px. ``extent_verify`` runs both. A point the default route
+#: qualifies is never changed.
+NET_TAPE_EXTENT_ENV = "TENNIS_CAMERA_NET_TAPE_EXTENT"
+NET_TAPE_EXTENT_MODES = ("off", "on", "extent_solve", "verify", "extent_verify")
+TAPE_EXTENT_SOURCE = "observed_tape_beyond_service_line"
+TAPE_VERIFY_SOURCE = "verified_intrinsic_tape"
+TAPE_GAP_FACTOR = 3.0
+TAPE_EXTENT_PREDICTION_PX = 12.0  # candidate to intrinsic-predicted tape, at 1080 rows
+TAPE_EXTENT_MARGIN_PX = 8.0  # columns this far past the service line's image ends, at 1080
+TAPE_EXTENT_SLACK_PX = 3.0  # tape edge search around the candidate line, at 1080
+TAPE_EXTENT_MIN_SAMPLES = 4
+TAPE_VERIFY_REACH_PX = 8.0  # the direct gate
+TAPE_VERIFY_MIN_SUPPORT = 0.6  # of visible cord columns, overall and beyond the singles lines
+
+
+#: ``TENNIS_CAMERA_RESCUE_SHARED=include|exclude`` (camera-collapse-20261111, default
+#: ``include`` = unchanged). With ``exclude`` a point camera certified by a rescue route (tape
+#: profile, extent or verify) keeps its own camera but is left out of match-wide estimates: the
+#: shared-net / intrinsic fallback cameras of the other points (built as with the rescue off),
+#: the shared camera centre and the match rig prior. camera-anchor-witness found that rescued cameras
+#: moving the shared centre lost Hawk-Eye-matched strikes on clips they never touched (897 -> 878).
+RESCUE_SHARED_ENV = "TENNIS_CAMERA_RESCUE_SHARED"
+
+
+#: ``TENNIS_CAMERA_RESCUE_SHARED=exclude``: the point cameras as with the rescue off, written next
+#: to ``camera_P_per_point.npz`` when a rescue route certified any camera. The expansion expands
+#: it too and the shared centre fits on it, so a rescue changes only its own points.
+UNRESCUED_POINT_CAMERA = "camera_P_per_point_unrescued_v1.npz"
+
+
+def write_point_cameras(
+    path,
+    Ps: dict,
+    sources: dict,
+    ancestry: dict,
+    direct_pts: set,
+    net_observations: dict,
+    net_observation_sources: dict,
+    reference_frames: dict,
+    homographies: dict,
+    net_support: str,
+) -> list[int]:
+    """Write one ``camera_P_per_point.npz``-shaped file; returns the ordered points."""
+    ordered = sorted(Ps)
+    residuals = {
+        point: calibration_residuals(
+            Ps[point],
+            homographies[point],
+            net_observations.get(point),
+            net_support,
+        )
+        for point in ordered
+    }
+    reliable = {
+        point: (
+            sources[point] == "direct"
+            and residuals[point][0] <= 4.0
+            and np.isfinite(residuals[point][1])
+            and residuals[point][1] <= 8.0
+        )
+        for point in ordered
+    }
+    confidence = {
+        point: (
+            float(np.exp(-residuals[point][0] / 4.0 - residuals[point][1] / 8.0))
+            if reliable[point]
+            else 0.25
+            if "fallback" in sources[point]
+            else 0.0
+        )
+        for point in ordered
+    }
+    net_cord_xy = np.full((len(ordered), 9, 2), np.nan, dtype=float)
+    net_cord_valid = np.zeros(len(ordered), dtype=bool)
+    for index, point in enumerate(ordered):
+        observations = net_observations.get(point)
+        if not observations:
+            continue
+        observed = np.asarray([[row[2], row[4]] for row in observations], dtype=float)
+        if observed.shape != (9, 2) or not np.isfinite(observed).all():
+            continue
+        net_cord_xy[index] = observed
+        net_cord_valid[index] = net_source_is_tape_top(
+            net_observation_sources.get(point, "unavailable")
+        )
+    np.savez_compressed(
+        path,
+        pts=np.array(ordered),
+        P=np.stack([Ps[p] for p in ordered]),
+        source=np.array([sources[p] for p in ordered]),
+        direct_pts=np.array(sorted(direct_pts)),
+        reliable=np.array([reliable[p] for p in ordered], dtype=bool),
+        ground_residual_px=np.array([residuals[p][0] for p in ordered], dtype=float),
+        net_residual_px=np.array([residuals[p][1] for p in ordered], dtype=float),
+        confidence=np.array([confidence[p] for p in ordered], dtype=float),
+        fallback_ancestry=np.array([json.dumps(ancestry[p]) for p in ordered]),
+        frame_scope=np.repeat("point_static", len(ordered)),
+        reference_frame=np.array([reference_frames.get(p, "") for p in ordered]),
+        net_cord_xy=net_cord_xy,
+        net_cord_valid=net_cord_valid,
+        net_cord_source=np.array(
+            [net_observation_sources.get(point, "unavailable") for point in ordered]
+        ),
+    )
+    return ordered
+
+
+def rescued_net_sources() -> frozenset[str]:
+    return frozenset({TAPE_PROFILE_SOURCE, TAPE_EXTENT_SOURCE, TAPE_VERIFY_SOURCE})
+
+
+def rescue_shared_mode() -> str:
+    mode = os.environ.get(RESCUE_SHARED_ENV, "include").strip().lower() or "include"
+    if mode not in ("include", "exclude"):
+        raise ValueError(f"{RESCUE_SHARED_ENV} must be include or exclude, not {mode!r}")
+    return mode
+
+
+NET_TAPE_WITNESS_ENV = "TENNIS_CAMERA_NET_TAPE_WITNESS"
+
+
+def net_tape_witness_mode() -> str:
+    """``on`` adds :func:`rescue_witness` to every camera ``TENNIS_CAMERA_NET_TAPE_EXTENT`` adds.
+
+    Research-only, like ``TENNIS_CAMERA_NET_TAPE_EXTENT``: the kept route is
+    ``TENNIS_CAMERA_TAPE_RESCUE=witnessed`` (camera-collapse reopen R1).
+    """
+    mode = os.environ.get(NET_TAPE_WITNESS_ENV, "off").strip().lower() or "off"
+    if mode not in ("off", "on"):
+        raise ValueError(f"{NET_TAPE_WITNESS_ENV} must be off or on, not {mode!r}")
+    return mode
+
+
+def net_tape_extent_mode() -> str:
+    mode = os.environ.get(NET_TAPE_EXTENT_ENV, "off").strip().lower() or "off"
+    if mode not in NET_TAPE_EXTENT_MODES:
+        raise ValueError(
+            f"{NET_TAPE_EXTENT_ENV} must be one of {NET_TAPE_EXTENT_MODES}, not {mode!r}"
+        )
+    return mode
+
+
+def _cord_points(P: np.ndarray, court_x: np.ndarray, support: str) -> np.ndarray:
+    return project(
+        P,
+        np.c_[
+            court_x,
+            np.full_like(court_x, NET_Y),
+            [net_height_at_x(float(x), support) for x in court_x],
+        ],
+    )
+
+
+def measure_tape_beyond_service_line(
+    img: np.ndarray,
+    H: np.ndarray,
+    candidates: list,
+    *,
+    support: str = NET_SUPPORT,
+    evidence: dict | None = None,
+) -> list | None:
+    """Extent route for ``measure_net_band``: tape samples outside a coinciding service line.
+
+    ``candidates`` are ``measure_net_band``'s windowed Hough candidates ``(mean_y, -overlap,
+    (x1, y1, x2, y2))``. Returns observations in ``measure_net_band``'s format, or None when no
+    service line coincides with a long candidate near the predicted tape (the caller then runs
+    its default route unchanged).
+    """
+    height, width = img.shape[:2]
+    scale = height / 1080.0
+    solved = intrinsic_projection_from_ground(H, w=width, h=height)
+    if solved is None:
+        return None
+    predicted, _ = solved
+    band = 0.012 * height
+    lines = []
+    for depth in (NET_Y - SERVICE_FROM_NET, NET_Y + SERVICE_FROM_NET):
+        ends = cv2.perspectiveTransform(
+            np.float32([[[SINGLES_INSET, depth], [COURT_W - SINGLES_INSET, depth]]]), H
+        )[0].astype(float)
+        lines.append(ends[np.argsort(ends[:, 0])])
+    cord_x = np.linspace(NET_POST_X[0], NET_POST_X[1], 321)
+    cord = _cord_points(predicted, cord_x, support)
+    if not np.isfinite(cord).all():
+        return None
+    order = np.argsort(cord[:, 0])
+
+    def predicted_row(x: float) -> float:
+        return float(np.interp(x, cord[order, 0], cord[order, 1]))
+
+    def line_row(ends: np.ndarray, x: float) -> float:
+        ratio = (x - ends[0, 0]) / max(ends[1, 0] - ends[0, 0], 1e-6)
+        return float(ends[0, 1] + ratio * (ends[1, 1] - ends[0, 1]))
+
+    margin = TAPE_EXTENT_MARGIN_PX * scale
+    kept = []
+    span = None
+    for mean_y, _negative_overlap, (x1, y1, x2, y2) in candidates:
+        mid = 0.5 * (x1 + x2)
+        for ends in lines:
+            if abs(mean_y - line_row(ends, mid)) > band:
+                continue
+            past = x1 < ends[0, 0] - margin or x2 > ends[1, 0] + margin
+            near = abs(mean_y - predicted_row(mid)) <= TAPE_EXTENT_PREDICTION_PX * scale
+            if past and near:
+                kept.append((x1, y1, x2, y2))
+                span = (
+                    ends
+                    if span is None or ends[1, 0] - ends[0, 0] > span[1, 0] - span[0, 0]
+                    else span
+                )
+    if evidence is not None:
+        evidence["extent_candidates"] = len(kept)
+    if not kept:
+        return None
+
+    def kept_row(x: float) -> float:
+        covering = [s for s in kept if s[0] <= x <= s[2]]
+        if not covering:
+            covering = [min(kept, key=lambda s: min(abs(x - s[0]), abs(x - s[2])))]
+        rows = [s[1] + (x - s[0]) / max(s[2] - s[0], 1.0) * (s[3] - s[1]) for s in covering]
+        return float(np.median(rows))
+
+    gray = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32), (3, 3), 0)
+    centre = project(predicted, [[COURT_W / 2, NET_Y, 0.0], [COURT_W / 2, NET_Y, NET_H_CENTER]])
+    tape_band = int(
+        np.clip(
+            round(TAPE_PROFILE_BAND_FRACTION * abs(centre[0, 1] - centre[1, 1])),
+            *TAPE_PROFILE_BAND_PX,
+        )
+    )
+    response = tape_band_response(gray, tape_band, one_sided=True)
+    slack = int(math.ceil(TAPE_EXTENT_SLACK_PX * scale))
+    ground = cv2.perspectiveTransform(np.float32([np.c_[cord_x, np.full_like(cord_x, NET_Y)]]), H)[
+        0
+    ].astype(float)
+    sides: list[list[tuple[float, float, float, float]]] = [[], []]
+    for x_court, (u, _v), (gu, gv) in zip(cord_x, cord, ground, strict=True):
+        if not (10 <= u < width - 10):
+            continue
+        if span[0, 0] - margin <= u <= span[1, 0] + margin:
+            continue
+        row = kept_row(float(u))
+        lo, hi = int(round(row)) - slack, int(round(row)) + slack
+        if lo < 2 * tape_band + 2 or hi >= height - 2 * tape_band - 2:
+            continue
+        values = response[lo : hi + 1, int(round(u))]
+        j = int(np.argmax(values))
+        side = 0 if u < span[0, 0] else 1
+        sides[side].append(
+            (
+                float(x_court),
+                float(u),
+                float(gv),
+                lo + j + 0.5 if values[j] >= TAPE_PROFILE_MIN_EDGE else np.nan,
+            )
+        )
+    observations = []
+    for columns in sides:
+        if not columns:
+            continue
+        for chunk in np.array_split(np.asarray(columns, float), max(1, min(5, len(columns) // 4))):
+            ok = np.isfinite(chunk[:, 3])
+            if ok.sum() < max(2, 0.5 * len(chunk)):
+                continue
+            x_court = float(np.median(chunk[ok, 0]))
+            observations.append(
+                (
+                    x_court,
+                    net_height_at_x(x_court, support),
+                    float(np.median(chunk[ok, 1])),
+                    float(np.median(chunk[ok, 2])),
+                    float(np.median(chunk[ok, 3])),
+                )
+            )
+    if evidence is not None:
+        evidence["extent_samples"] = len(observations)
+    if len(observations) < TAPE_EXTENT_MIN_SAMPLES or not all(sides):
+        return None
+    return sorted(observations, key=lambda row: row[2])
+
+
+def verify_projection_on_tape(
+    image: np.ndarray,
+    homography: np.ndarray,
+    *,
+    w: int,
+    h: int,
+    support: str = NET_SUPPORT,
+) -> tuple[np.ndarray | None, list | None, dict]:
+    """``verify`` route for one point: (projection or None, observations, evidence).
+
+    The intrinsic-ground camera is accepted when its projected cord lands on an observed tape
+    edge (``tape_band_response`` >= ``TAPE_PROFILE_MIN_EDGE``) within ``TAPE_VERIFY_REACH_PX``
+    on at least ``TAPE_VERIFY_MIN_SUPPORT`` of the visible cord columns, overall and beyond the
+    singles lines (where a coinciding service line does not continue), the implied camera
+    distance is plausible, and the found edges reproject within the direct gate (8 px).
+    """
+    solved = intrinsic_projection_from_ground(homography, w=w, h=h)
+    if solved is None:
+        return None, None, {"reason": "no_homography_focal"}
+    P, focal = solved
+    evidence: dict = {"focal_px": float(focal)}
+    check = focal_geometry_check(homography, focal)
+    evidence["focal_check"] = check
+    if not check["plausible"]:
+        return None, None, {**evidence, "reason": "focal_implausible"}
+    height, width = image.shape[:2]
+    scale = height / 1080.0
+    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32), (3, 3), 0)
+    centre = project(P, [[COURT_W / 2, NET_Y, 0.0], [COURT_W / 2, NET_Y, NET_H_CENTER]])
+    band = int(
+        np.clip(
+            round(TAPE_PROFILE_BAND_FRACTION * abs(centre[0, 1] - centre[1, 1])),
+            *TAPE_PROFILE_BAND_PX,
+        )
+    )
+    response = tape_band_response(gray, band)
+    reach = int(math.ceil(TAPE_VERIFY_REACH_PX * scale))
+    court_x = np.linspace(NET_POST_X[0], NET_POST_X[1], 181)
+    cord = _cord_points(P, court_x, support)
+    ground = cv2.perspectiveTransform(
+        np.float32([np.c_[court_x, np.full_like(court_x, NET_Y)]]), homography
+    )[0].astype(float)
+    rows = []
+    for x, (u, v), (_gu, gv) in zip(court_x, cord, ground, strict=True):
+        col = int(round(u))
+        if not (10 <= col < width - 10):
+            continue
+        if not (2 * band + reach + 4 <= v < height - 2 * band - reach - 4):
+            continue
+        candidates = np.arange(int(round(v - 0.5)) - reach, int(round(v - 0.5)) + reach + 1)
+        values = response[candidates, col]
+        j = int(np.argmax(values))
+        found = candidates[j] + 0.5 if values[j] >= TAPE_PROFILE_MIN_EDGE else np.nan
+        outer = x < SINGLES_INSET or x > COURT_W - SINGLES_INSET
+        rows.append((float(x), float(u), float(gv), found, outer))
+    if not rows:
+        return None, None, {**evidence, "reason": "cord_outside_picture"}
+    table = np.asarray([r[:4] for r in rows], float)
+    outer = np.asarray([r[4] for r in rows], bool)
+    supported = np.isfinite(table[:, 3])
+    evidence["support"] = round(float(supported.mean()), 3)
+    evidence["outer_support"] = round(float(supported[outer].mean()), 3) if outer.any() else 0.0
+    if (
+        evidence["support"] < TAPE_VERIFY_MIN_SUPPORT
+        or evidence["outer_support"] < TAPE_VERIFY_MIN_SUPPORT
+    ):
+        return None, None, {**evidence, "reason": "tape_not_on_cord"}
+    observations = []
+    for chunk in np.array_split(table, 9):
+        ok = np.isfinite(chunk[:, 3])
+        if ok.sum() < max(2, 0.5 * len(chunk)):
+            continue
+        x = float(np.median(chunk[ok, 0]))
+        observations.append(
+            (
+                x,
+                net_height_at_x(x, support),
+                float(np.median(chunk[ok, 1])),
+                float(np.median(chunk[ok, 2])),
+                float(np.median(chunk[ok, 3])),
+            )
+        )
+    ground_residual, net_residual = calibration_residuals(P, homography, observations, support)
+    consistency = net_reprojection_check(P, homography)
+    evidence.update(
+        {
+            "samples": len(observations),
+            "ground_residual_px": float(ground_residual),
+            "net_residual_px": float(net_residual) if np.isfinite(net_residual) else None,
+        }
+    )
+    accepted = (
+        len(observations) >= TAPE_PROFILE_MIN_SAMPLES
+        and consistency["ground_err_px"] <= 0.5
+        and ground_residual <= 0.5
+        and np.isfinite(net_residual)
+        and net_residual <= 8.0
+        and min(consistency["net_px"]) >= 3
+    )
+    evidence["reason"] = "direct" if accepted else "verify_rejected"
+    return (P if accepted else None), observations, evidence
+
+
 def solve_f_from_net(
     H: np.ndarray,
     net_obs,
@@ -592,6 +1461,16 @@ def net_observation_residuals(
     within = physical[
         (physical[:, 0] >= observed_sorted[0, 0]) & (physical[:, 0] <= observed_sorted[-1, 0])
     ]
+    spacing = np.diff(observed_sorted[:, 0])
+    if len(spacing) >= 2:
+        # Observations in separate runs (the extent route measures the tape only beyond a
+        # coinciding service line) are not interpolated across the unobserved gap. Uniform
+        # samples (the Hough route's nine) never have a gap this wide.
+        wide = spacing > TAPE_GAP_FACTOR * max(float(np.median(spacing)), 1.0)
+        for left_x, right_x in zip(
+            observed_sorted[:-1, 0][wide], observed_sorted[1:, 0][wide], strict=True
+        ):
+            within = within[(within[:, 0] <= left_x) | (within[:, 0] >= right_x)]
     if not len(within):
         return observed_to_physical
     observed_y = np.interp(within[:, 0], observed_sorted[:, 0], observed_sorted[:, 1])
@@ -714,22 +1593,15 @@ def fixed_f_projection_from_ground(
 def draw_projection_audit(img: np.ndarray, P: np.ndarray, label: str) -> np.ndarray:
     """Draw physical-height references that make bad vertical projections easy to spot."""
     out = img.copy()
-    net_top = project(
-        P,
-        [
-            [NET_POST_X[0], NET_Y, NET_H_POST],
-            [COURT_W / 2, NET_Y, NET_H_CENTER],
-            [NET_POST_X[1], NET_Y, NET_H_POST],
-        ],
-    )
-    net_ground = project(
-        P,
-        [[NET_POST_X[0], NET_Y, 0], [COURT_W / 2, NET_Y, 0], [NET_POST_X[1], NET_Y, 0]],
-    )
-    for top, ground in zip(net_top, net_ground):
-        cv2.line(out, tuple(np.int32(top)), tuple(np.int32(ground)), (0, 0, 255), 2)
-    for a, b in ((0, 1), (1, 2)):
-        cv2.line(out, tuple(np.int32(net_top[a])), tuple(np.int32(net_top[b])), (0, 255, 255), 2)
+    from cv.viz.net_overlay_geometry import singles_net_points
+
+    world = singles_net_points()
+    net_top = project(P, world)
+    cv2.polylines(out, [np.rint(net_top).astype(np.int32)], False, (0, 255, 255), 2)
+    # Singles sticks and the centre strap, never doubles-width flat tape.
+    for x in (*NET_STICK_X, COURT_W / 2):
+        pole = project(P, [[x, NET_Y, 0], [x, NET_Y, net_height_at_x(x)]])
+        cv2.line(out, tuple(np.int32(pole[0])), tuple(np.int32(pole[1])), (0, 0, 255), 2)
 
     # Two-metre poles at the service-line centres exercise the vertical column away from the net.
     for y in (NET_Y - 6.40, NET_Y + 6.40):
@@ -774,6 +1646,42 @@ def write_audit_montage(
     return path
 
 
+#: Geometry check on a direct camera's net-solved focal (default ``log`` since 2026-11-02). The focal and the
+#: projected doubles width at the net imply the camera's distance to the net
+#: (focal * COURT_W / width_px); a 33k px focal on a ~1000 px court puts the camera ~360 m away.
+#: ``log`` records the check in the evidence and camera_focal_check_v1.json without changing any
+#: decision; ``refuse`` also refuses the direct camera. ``off``: not computed (the default before 2026-11-02).
+FOCAL_CHECK_ENV = "TENNIS_CAMERA_FOCAL_CHECK"
+FOCAL_CHECK_MODES = ("off", "log", "refuse")
+FOCAL_CHECK_DISTANCE_M = (5.0, 200.0)
+FOCAL_CHECK_DEFAULT = "log"
+
+
+def focal_check_mode() -> str:
+    mode = (
+        os.environ.get(FOCAL_CHECK_ENV, FOCAL_CHECK_DEFAULT).strip().lower() or FOCAL_CHECK_DEFAULT
+    )
+    if mode not in FOCAL_CHECK_MODES:
+        raise ValueError(f"{FOCAL_CHECK_ENV} must be one of {FOCAL_CHECK_MODES}, not {mode!r}")
+    return mode
+
+
+def focal_geometry_check(homography: np.ndarray, focal: float) -> dict:
+    """Camera distance to the net implied by ``focal`` and the court's projected width there."""
+    ends = cv2.perspectiveTransform(
+        np.float32([[[0.0, NET_Y], [COURT_W, NET_Y]]]), np.asarray(homography, float)
+    )[0]
+    width_px = float(np.linalg.norm(ends[1] - ends[0]))
+    distance = float(focal) * COURT_W / width_px if width_px > 0 else float("inf")
+    low, high = FOCAL_CHECK_DISTANCE_M
+    return {
+        "focal_px": float(focal),
+        "net_width_px": round(width_px, 1),
+        "implied_distance_m": round(distance, 1),
+        "plausible": bool(low <= distance <= high),
+    }
+
+
 def direct_projection_from_net(
     homography: np.ndarray,
     observations: list | None,
@@ -790,6 +1698,15 @@ def direct_projection_from_net(
     """
     if observations is None or focal is None:
         return None, {"reliable": False, "reason": "missing_net_or_focal"}
+    mode = focal_check_mode()
+    check_focal = focal_geometry_check(homography, focal) if mode != "off" else None
+    if mode == "refuse" and not check_focal["plausible"]:
+        return None, {
+            "reliable": False,
+            "reason": "direct_focal_implausible",
+            "focal_px": float(focal),
+            "focal_check": check_focal,
+        }
     projection = fixed_f_projection_from_ground(homography, focal, w=w, h=h)
     ground_residual, net_residual = calibration_residuals(
         projection, homography, observations, support
@@ -811,6 +1728,7 @@ def direct_projection_from_net(
         "minimum_net_height_px": float(min(check["net_px"])),
         "focal_px": float(focal),
         "net_support": support,
+        **({"focal_check": check_focal} if check_focal is not None else {}),
     }
     return (projection if accepted else None), evidence
 
@@ -826,6 +1744,59 @@ def measure_point_net(
     image = cv2.imread(path)
     if image is None:
         return point, None, None, None, "unavailable"
+    result = _measure_point_net_default(
+        point, homography, path, image, image_width, image_height, support, tape_measurement
+    )
+    mode = net_tape_extent_mode()
+    if mode not in ("on", "extent_solve", "extent_verify"):
+        return result
+    _, _, observations, focal, _ = result
+    if focal is not None:
+        projection, _ = direct_projection_from_net(
+            homography, observations, focal, w=image_width, h=image_height, support=support
+        )
+        if projection is not None:
+            return result  # the default route qualifies; the extent route never replaces it
+    extent: dict = {}
+    beyond = measure_net_band(
+        image,
+        homography,
+        support=support,
+        tape_measurement=tape_measurement,
+        tape_extent=True,
+        extent_evidence=extent,
+    )
+    if beyond is None or not extent.get("used"):
+        return result
+    if mode == "extent_solve":
+        # R2 §4 item 1 literally: focal solved from the extent samples. Kept for comparison
+        # only: in these high far views the tape height moves ~2 px between f = 690 and
+        # 1,070 px while a 4 m height above the net moves 14%, so the solve is ill-conditioned.
+        beyond_focal = solve_f_from_net(homography, beyond, w=image_width, h=image_height)
+    else:
+        # The extent samples witness the ground-homography intrinsic camera (its focal from
+        # square-pixel self-calibration); the direct gate then checks them within 8 px.
+        solved = intrinsic_projection_from_ground(homography, w=image_width, h=image_height)
+        beyond_focal = (
+            solved[1]
+            if solved is not None and focal_geometry_check(homography, solved[1])["plausible"]
+            else None
+        )
+    if beyond_focal is None:
+        return result
+    return point, os.path.basename(path), beyond, beyond_focal, TAPE_EXTENT_SOURCE
+
+
+def _measure_point_net_default(
+    point: int,
+    homography: np.ndarray,
+    path: str,
+    image: np.ndarray,
+    image_width: int,
+    image_height: int,
+    support: str,
+    tape_measurement: str,
+) -> tuple[int, str | None, list | None, float | None, str]:
     observations = measure_net_band(
         image, homography, support=support, tape_measurement=tape_measurement
     )
@@ -1518,6 +2489,7 @@ def main() -> int:
     # independently reprojects. A free DLT can fit the tape only by moving known court
     # geometry, which hides bad net detections and corrupts every downstream 3D anchor.
     Ps = {}
+    focal_checks: dict[int, dict] = {}
     for pt, H in zip(pts.tolist(), Hs):
         obs = net_observations.get(pt)
         if obs is None:
@@ -1528,9 +2500,166 @@ def main() -> int:
         P, _evidence = direct_projection_from_net(
             H, obs, focal, w=image_width, h=image_height, support=args.net_support
         )
+        if "focal_check" in _evidence:
+            focal_checks[pt] = {**_evidence["focal_check"], "direct": P is not None}
         if P is None:
             continue
         Ps[pt] = P
+    # The observation state before any rescue route (RESCUE_SHARED=exclude's unrescued file).
+    pre_rescue = (dict(net_observations), dict(net_observation_sources), dict(reference_frames))
+    rescue_mode = tape_rescue_mode()
+    rescued: dict[int, dict] = {}
+    if rescue_mode in ("profile", "witnessed"):
+        for pt, H in zip(pts.tolist(), Hs):
+            if pt in Ps:
+                continue
+            path = clip_frame(pt)
+            image = cv2.imread(path) if path is not None else None
+            if image is None:
+                rescued[pt] = {"reason": "unavailable", "direct": False}
+                continue
+            P, obs, evidence = rescue_projection_from_tape_profile(
+                image, H, w=image_width, h=image_height, support=args.net_support
+            )
+            if P is not None and rescue_mode == "witnessed":
+                passed, witness = rescue_witness(image, H, P, support=args.net_support)
+                evidence = {**evidence, "witness": witness}
+                if not passed:
+                    evidence["reason"] = f"witness_refused_{witness['reason']}"
+                    P = None
+            rescued[pt] = {
+                **evidence,
+                "hough_route": net_observation_sources.get(pt, "unavailable"),
+                "frame": os.path.basename(path),
+                "direct": P is not None,
+            }
+            if P is None:
+                continue
+            Ps[pt] = P
+            net_observations[pt] = obs
+            net_observation_sources[pt] = TAPE_PROFILE_SOURCE
+            reference_frames[pt] = os.path.basename(path)
+        with open(os.path.join(args.out, "camera_tape_rescue_v1.json"), "w") as handle:
+            json.dump(
+                {
+                    "schema": "camera_tape_rescue_v1",
+                    "mode": rescue_mode,
+                    "rescued": sorted(p for p, r in rescued.items() if r["direct"]),
+                    "points": {str(p): r for p, r in sorted(rescued.items())},
+                },
+                handle,
+                indent=1,
+                default=float,
+            )
+        print(
+            f"tape rescue ({rescue_mode}): {sum(r['direct'] for r in rescued.values())}/{len(rescued)} "
+            "points without a Hough direct camera rescued"
+        )
+    extent_mode = net_tape_extent_mode()
+    if extent_mode != "off":
+        verified: dict[int, dict] = {}
+        if extent_mode in ("verify", "extent_verify"):
+            for pt, H in zip(pts.tolist(), Hs):
+                if pt in Ps:
+                    continue
+                path = clip_frame(pt)
+                image = cv2.imread(path) if path is not None else None
+                if image is None:
+                    verified[pt] = {"reason": "unavailable", "direct": False}
+                    continue
+                P, obs, evidence = verify_projection_on_tape(
+                    image, H, w=image_width, h=image_height, support=args.net_support
+                )
+                verified[pt] = {
+                    **evidence,
+                    "hough_route": net_observation_sources.get(pt, "unavailable"),
+                    "frame": os.path.basename(path),
+                    "direct": P is not None,
+                }
+                if P is None:
+                    continue
+                Ps[pt] = P
+                net_observations[pt] = obs
+                net_observation_sources[pt] = TAPE_VERIFY_SOURCE
+                reference_frames[pt] = os.path.basename(path)
+        pre_witness_verified = sorted(p for p, r in verified.items() if r["direct"])
+        witnessed: dict[int, dict] = {}
+        if net_tape_witness_mode() == "on":
+            # camera-anchor-witness's paint + cord-end witness on every camera this switch added:
+            # the net cannot see a court registered an alley sideways (wrong-band fixtures).
+            for pt, H in zip(pts.tolist(), Hs):
+                if pt not in Ps or net_observation_sources.get(pt) not in (
+                    TAPE_EXTENT_SOURCE,
+                    TAPE_VERIFY_SOURCE,
+                ):
+                    continue
+                path = clip_frame(pt)
+                image = cv2.imread(path) if path is not None else None
+                passed, witness = (
+                    rescue_witness(image, H, Ps[pt], support=args.net_support)
+                    if image is not None
+                    else (False, {"reason": "unavailable"})
+                )
+                witnessed[pt] = {"passed": bool(passed), "reason": witness["reason"]}
+                if not passed:
+                    del Ps[pt]
+                    net_observation_sources[pt] = f"witness_refused_{witness['reason']}"
+                    if pt in verified:
+                        # The receipt's directs are the cameras kept, not the pre-witness candidates.
+                        verified[pt]["direct"] = False
+                        verified[pt]["witness_refused"] = True
+        extent_points = sorted(
+            p for p in Ps if net_observation_sources.get(p) == TAPE_EXTENT_SOURCE
+        )
+        with open(os.path.join(args.out, "camera_net_tape_extent_v1.json"), "w") as handle:
+            json.dump(
+                {
+                    "schema": "camera_net_tape_extent_v1",
+                    "mode": extent_mode,
+                    "extent_direct": extent_points,
+                    "verified_direct": sorted(p for p, r in verified.items() if r["direct"]),
+                    "pre_witness_verified_direct": pre_witness_verified,
+                    "verify_points": {str(p): r for p, r in sorted(verified.items())},
+                    "witness": net_tape_witness_mode(),
+                    "witness_points": {str(p): r for p, r in sorted(witnessed.items())},
+                },
+                handle,
+                indent=1,
+                default=float,
+            )
+        print(
+            f"net tape extent ({extent_mode}): {len(extent_points)} extent direct, "
+            f"{sum(r['direct'] for r in verified.values())}/{len(verified)} verified "
+            f"({len(pre_witness_verified)} before the witness)"
+        )
+    if focal_checks:
+        implausible = sorted(p for p, c in focal_checks.items() if not c["plausible"])
+        with open(os.path.join(args.out, "camera_focal_check_v1.json"), "w") as handle:
+            json.dump(
+                {
+                    "schema": "camera_focal_check_v1",
+                    "mode": focal_check_mode(),
+                    "distance_m": list(FOCAL_CHECK_DISTANCE_M),
+                    "points": {str(p): c for p, c in sorted(focal_checks.items())},
+                },
+                handle,
+                indent=1,
+            )
+        print(
+            f"focal check ({focal_check_mode()}): {len(implausible)}/{len(focal_checks)} "
+            f"implausible (camera distance outside {FOCAL_CHECK_DISTANCE_M} m)"
+        )
+    # TENNIS_CAMERA_RESCUE_SHARED=exclude: a rescued camera changes only its own point. The
+    # fallback cameras of every other point are built from the Hough-route directs alone (exactly
+    # as with the rescue off) and the rescued cameras are laid back afterwards (camera-collapse
+    # reopen R2: without this the shared vertical column moved all 56 Shelton-Humbert fallbacks).
+    set_aside: dict[int, np.ndarray] = {}
+    if rescue_shared_mode() == "exclude":
+        set_aside = {
+            p: Ps.pop(p)
+            for p in sorted(Ps)
+            if net_observation_sources.get(p) in rescued_net_sources()
+        }
     direct_pts = set(Ps)
     direct_count = len(direct_pts)
     homographies = dict(zip(pts.tolist(), Hs))
@@ -1597,71 +2726,46 @@ def main() -> int:
             f"{len(Ps)}/{len(homographies)} projections, "
             f"median focal {np.median(focal_values):.0f}px"
         )
+    unrescued = None
+    if set_aside:
+        unrescued = (
+            dict(Ps),
+            dict(sources),
+            {p: list(a) for p, a in ancestry.items()},
+            set(direct_pts),
+        )
+        Ps.update(set_aside)
+        sources.update({p: "direct" for p in set_aside})
+        ancestry.update({p: [] for p in set_aside})
+        direct_pts |= set(set_aside)
+        direct_count = len(direct_pts)
+        print(f"rescue shared (exclude): {len(set_aside)} rescued cameras kept out of fallbacks")
     print(
         f"projections: {direct_count} direct net measurements + "
         f"{len(Ps) - direct_count} fallbacks = {len(Ps)}/{len(pts)}"
     )
-    ordered = sorted(Ps)
-    residuals = {
-        point: calibration_residuals(
-            Ps[point],
-            homographies[point],
-            net_observations.get(point),
+    ordered = write_point_cameras(
+        os.path.join(args.out, "camera_P_per_point.npz"),
+        Ps,
+        sources,
+        ancestry,
+        direct_pts,
+        net_observations,
+        net_observation_sources,
+        reference_frames,
+        homographies,
+        args.net_support,
+    )
+    if unrescued is not None:
+        # What every match-wide estimate reads under RESCUE_SHARED=exclude: the cameras exactly
+        # as with the rescue off (rescued points keep the fallback they would have had).
+        write_point_cameras(
+            os.path.join(args.out, UNRESCUED_POINT_CAMERA),
+            *unrescued,
+            *pre_rescue,
+            homographies,
             args.net_support,
         )
-        for point in ordered
-    }
-    reliable = {
-        point: (
-            sources[point] == "direct"
-            and residuals[point][0] <= 4.0
-            and np.isfinite(residuals[point][1])
-            and residuals[point][1] <= 8.0
-        )
-        for point in ordered
-    }
-    confidence = {
-        point: (
-            float(np.exp(-residuals[point][0] / 4.0 - residuals[point][1] / 8.0))
-            if reliable[point]
-            else 0.25
-            if "fallback" in sources[point]
-            else 0.0
-        )
-        for point in ordered
-    }
-    net_cord_xy = np.full((len(ordered), 9, 2), np.nan, dtype=float)
-    net_cord_valid = np.zeros(len(ordered), dtype=bool)
-    for index, point in enumerate(ordered):
-        observations = net_observations.get(point)
-        if not observations:
-            continue
-        observed = np.asarray([[row[2], row[4]] for row in observations], dtype=float)
-        if observed.shape != (9, 2) or not np.isfinite(observed).all():
-            continue
-        net_cord_xy[index] = observed
-        net_cord_valid[index] = net_source_is_tape_top(
-            net_observation_sources.get(point, "unavailable")
-        )
-    np.savez_compressed(
-        os.path.join(args.out, "camera_P_per_point.npz"),
-        pts=np.array(ordered),
-        P=np.stack([Ps[p] for p in ordered]),
-        source=np.array([sources[p] for p in ordered]),
-        direct_pts=np.array(sorted(direct_pts)),
-        reliable=np.array([reliable[p] for p in ordered], dtype=bool),
-        ground_residual_px=np.array([residuals[p][0] for p in ordered], dtype=float),
-        net_residual_px=np.array([residuals[p][1] for p in ordered], dtype=float),
-        confidence=np.array([confidence[p] for p in ordered], dtype=float),
-        fallback_ancestry=np.array([json.dumps(ancestry[p]) for p in ordered]),
-        frame_scope=np.repeat("point_static", len(ordered)),
-        reference_frame=np.array([reference_frames.get(p, "") for p in ordered]),
-        net_cord_xy=net_cord_xy,
-        net_cord_valid=net_cord_valid,
-        net_cord_source=np.array(
-            [net_observation_sources.get(point, "unavailable") for point in ordered]
-        ),
-    )
     if args.overlay and Ps:
         mid = sorted(Ps)[len(Ps) // 2]
         clip = os.path.join(args.out, args.frames_dir, f"pt{mid:04d}")
@@ -1669,22 +2773,7 @@ def main() -> int:
         if fps_:
             img = cv2.imread(fps_[len(fps_) // 2])
             P = Ps[mid]
-            # draw net band + a 2m-high pole at each service-T for scale
-            seg = project(
-                P,
-                [
-                    [NET_POST_X[0], NET_Y, NET_H_POST],
-                    [COURT_W / 2, NET_Y, NET_H_CENTER],
-                    [NET_POST_X[1], NET_Y, NET_H_POST],
-                ],
-            )
-            gnd = project(
-                P, [[NET_POST_X[0], NET_Y, 0], [COURT_W / 2, NET_Y, 0], [NET_POST_X[1], NET_Y, 0]]
-            )
-            for (x1, y1), (x2, y2) in zip(seg, gnd):
-                cv2.line(img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
-            for a, b in ((0, 1), (1, 2)):
-                cv2.line(img, tuple(np.int32(seg[a])), tuple(np.int32(seg[b])), (0, 255, 255), 2)
+            img = draw_projection_audit(img, P, f"pt{mid:04d} | singles net")
             out = os.path.join(args.out, f"camera_net_check_pt{mid:04d}.jpg")
             cv2.imwrite(out, img)
             print("overlay ->", out)
@@ -1711,6 +2800,8 @@ def main() -> int:
             "fallback_projections": len(Ps) - direct_count,
             "requested_points": len(pts),
             "audit_samples": min(args.audit, len(Ps)),
+            "tape_rescue": rescue_mode,
+            "tape_rescued_points": sum(r["direct"] for r in rescued.values()),
             "audit_path": audit_path,
         }
     )

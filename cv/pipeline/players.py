@@ -597,7 +597,7 @@ def extract_clip_frames(
     return index
 
 
-DECODE_MODES = ("cv2", "threads")
+DECODE_MODES = ("cv2", "threads", "nvjpeg")
 
 
 def detect_batches(
@@ -618,7 +618,10 @@ def detect_batches(
     ``pre_transform`` fixes the padding (from a marker picture), the pictures come from
     ``cv2.imread`` on worker threads (the same pixels as ultralytics' PIL read), and the
     padding, ``float()`` and ``/ 255`` run on the device in the same order as
-    ``BasePredictor.preprocess``. Postprocessing is the predictor's own. ``predict_options``
+    ``BasePredictor.preprocess``. ``nvjpeg`` (flops-audit 2026-10-27) is ``threads`` with the
+    JPEGs decoded on the card's NVJPG engines (``gpu_jpeg``: byte-identical to ``cv2.imread``,
+    any picture it cannot reproduce is decoded by cv2), straight into the device batch: the
+    stage no longer waits on CPU decode threads. Postprocessing is the predictor's own. ``predict_options``
     override the player-detection predict arguments (``serve_detector`` passes its own).
 
     ``engine_weights`` (with ``TENNIS_PLAYER_ENGINE=trt_fp16``, threads mode only; OUTPUT-
@@ -671,6 +674,17 @@ def detect_batches(
     torch_device = predictor.device
     stream = torch.cuda.Stream(torch_device) if torch_device.type == "cuda" else None
     pool = ThreadPoolExecutor(max_workers=decode_workers)
+    decoder = None
+    if decode == "nvjpeg" and torch_device.type == "cuda":
+        from cv.experiments.gpu_decode import gpu_jpeg
+        from cv.pipeline import switch_fallbacks
+
+        decoder = gpu_jpeg.open_decoder(torch_device.index or 0)
+        if decoder is None:  # same pictures from the cv2 threads, slower
+            switch_fallbacks.record(
+                "TENNIS_PLAYER_DECODE", "nvjpeg_unavailable", f"no nvJPEG on {torch_device}"
+            )
+    detect_batches.decoder = decoder.identity() if decoder is not None else None
 
     def imread(path: str) -> np.ndarray:
         picture = cv2.imread(path)
@@ -681,9 +695,14 @@ def detect_batches(
     def load(chunk):
         paths = [fp for _, fp, _ in chunk]
         with torch.cuda.stream(stream) if stream is not None else _null():
-            bgr = np.stack(list(pool.map(imread, paths)))
-            rgb = torch.from_numpy(bgr).pin_memory().to(torch_device, non_blocking=True)
-            rgb = rgb.flip(-1).permute(0, 3, 1, 2)
+            if decoder is not None:
+                rgb = decoder.decode_paths_rgb_chw(paths)  # (N, 3, H, W) RGB == cv2 pixels
+                if tuple(rgb.shape[2:]) != (height, width):
+                    raise ValueError(f"mixed-size frames in {paths[0]}")
+            else:
+                bgr = np.stack(list(pool.map(imread, paths)))
+                rgb = torch.from_numpy(bgr).pin_memory().to(torch_device, non_blocking=True)
+                rgb = rgb.flip(-1).permute(0, 3, 1, 2)
             im = torch.full(
                 (len(chunk), 3, *padded_shape), fill, dtype=torch.uint8, device=torch_device
             )
@@ -854,14 +873,18 @@ def main() -> int:
     ):
         for (pt, fp, t), result in zip(chunk, results):
             b = result.boxes
+            # One device-to-host copy per frame, not two synchronising copies per box (the
+            # same float32 values).
+            xyxy = b.xyxy.detach().cpu().numpy() if len(b) else None
+            conf = b.conf.detach().cpu() if len(b) else None
             for j in range(len(b)):
                 rows.append(
                     player_detection_row(
                         point=pt,
                         timestamp=t,
                         frame_path=fp,
-                        box=b.xyxy[j].detach().cpu().numpy(),
-                        confidence=float(b.conf[j]),
+                        box=xyxy[j].copy(),
+                        confidence=float(conf[j]),
                         image_size=image_size,
                         legacy_size=artifact_size,
                     )
@@ -898,6 +921,11 @@ def main() -> int:
             "coordinate_manifest": f"{out_csv}.coordinates.json",
             **({} if args.decode == "cv2" else {"decode": args.decode}),
             **({} if engine_weights is None else {"player_engine": detect_batches.engine}),
+            **(
+                {}
+                if getattr(detect_batches, "decoder", None) is None
+                else {"player_decoder": detect_batches.decoder}
+            ),
         }
     )
     return 0

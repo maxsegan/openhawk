@@ -76,7 +76,12 @@ def input_domain_admission(
                     )
                 # Reintegrate the actual candidate under the active original law;
                 # cached acceptance bits and fitted diagnostic measurements are unused.
-                with observation_net_seed.response_context(candidate["measurement"]["fit"]):
+                from cv.pipeline import s6_rifle_spin
+
+                with (
+                    observation_net_seed.response_context(candidate["measurement"]["fit"]),
+                    s6_rifle_spin.candidate_bounds(fit.get("rifle_spin")),
+                ):
                     flights = recipe.full.model.chain(scene, parameters)
                 slacks = original_domain_slacks_frames(scene, flights)
                 mesh = {}
@@ -161,6 +166,11 @@ def load(arguments: argparse.Namespace) -> dict:
         context, float(context["scene"].contact_frames[0])
     )
     initial_fit = candidate["measurement"]["fit"]
+    from cv.pipeline import s6_rifle_spin
+
+    # The selected search fit's per-flight rifle bounds (and spin-tie planes) bind the
+    # refinement too; they replace every other search candidate's registration.
+    s6_rifle_spin.register(initial_fit.get("rifle_spin"), replace=True)
     with observation_net_seed.response_context(initial_fit):
         reproduction = recipe.rescore.reproduction_receipt(
             context, candidate, args.athlete_prior_mode

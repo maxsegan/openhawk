@@ -420,3 +420,193 @@ def test_raw_cli_requires_unambiguous_explicit_input(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit):
         score_grammar.main()
+
+
+def test_drop_foreign_boards_blanks_other_matches_reads_only() -> None:
+    from cv.pipeline.score_grammar import drop_foreign_boards
+
+    def rec(a, b):
+        return {"raw": {"present": True, "rows": [{"name": a}, {"name": b}]}, "read": {"g1": "1"}}
+
+    records = [rec("DAVIDOVICH FOKINA", "DE MINAUR")] * 5 + [
+        rec("DE MINAUR", "DAVIDOVICH"),  # row order and spelling vary: kept
+        rec("MOUTET", "DE MINAUR"),  # another match: blanked
+        {"raw": {"present": False, "rows": []}, "read": {}},  # no board: kept as is
+    ]
+    out, dropped = drop_foreign_boards(records)
+    assert dropped == 1
+    assert out[6]["raw"] == {"present": False, "rows": []} and out[6]["read"] == {}
+    assert out[5] is records[5] and out[7] is records[7]
+
+
+def test_drop_foreign_boards_leaves_a_name_misreading_match_alone() -> None:
+    from cv.pipeline.score_grammar import drop_foreign_boards
+
+    def rec(a, b):
+        return {"raw": {"present": True, "rows": [{"name": a}, {"name": b}]}, "read": {"g1": "1"}}
+
+    records = [rec("RAMOS-VINOLAS", "BERRETTINI")] * 4 + [rec("RUBLEV", "BERRETTINI")] * 3
+    out, dropped = drop_foreign_boards(records)
+    assert dropped == 0 and out == records
+
+
+def test_own_boards_reject_a_ticker_read_more_often_than_the_match_board() -> None:
+    """Boulter-Osorio (score-reading sealed 2026-10-23): the box sat on a ticker of other
+    matches, so the dominant pair was a foreign one; the roster anchors the filter."""
+    from cv.pipeline.score_grammar import drop_foreign_boards, roster_splits
+
+    def rec(a, b):
+        return {"raw": {"present": True, "rows": [{"name": a}, {"name": b}]}, "read": {"g1": "1"}}
+
+    records = [rec("ALCARAZ", "SINNER")] * 6 + [rec("BOULTER", "OSORIO")] * 3
+    roster = roster_splits("wta_2026_2085_r16_292_katie_boulter_camila_osorio")
+    # the dominant-pair rule takes the ticker pair as the players, then its share guard
+    # reads the match's own board as name misreads and keeps every ticker read
+    assert drop_foreign_boards(records) == (records, 0)
+    report: dict = {}
+    out, dropped = drop_foreign_boards(records, roster=roster, report=report)
+    assert dropped == 6 and all(r["read"] == {} for r in out[:6]) and out[6] is records[6]
+    assert report["own"] == 3 and report["own_board_found"]
+
+
+def test_own_boards_fall_back_when_no_read_names_the_players() -> None:
+    from cv.pipeline.score_grammar import drop_foreign_boards, roster_splits
+
+    def rec(a, b):
+        return {"raw": {"present": True, "rows": [{"name": a}, {"name": b}]}, "read": {"g1": "1"}}
+
+    # a mislabelled source showing another match: behaves as the dominant-pair rule
+    records = [rec("ALTMAIER", "BAUTISTA AGUT")] * 5 + [rec("ALTMAIER", "NADAL")]
+    roster = roster_splits("atp_2025_0422_r128_276_hamad_medjedovic_aleksandar_kovacevic")
+    report: dict = {}
+    assert drop_foreign_boards(records, roster=roster, report=report) == drop_foreign_boards(records)  # fmt: skip
+    assert report["own_board_found"] is False
+
+
+def test_roster_matches_uncertain_splits_and_abbreviations() -> None:
+    from cv.pipeline.score_grammar import _name_tokens, roster_rows, roster_splits
+
+    def rows(a, b):
+        return (_name_tokens(a), _name_tokens(b))
+
+    budkov = roster_splits("atp_2025_0001_r32_1_elmer_moller_nicolai_budkov_kjaer")
+    assert roster_rows(rows("MOLLER", "BUDKOV KJAER"), budkov) == 2
+    ao = roster_splits("atp_2016_580_f_226_novak_djokovic_andy_murray")
+    assert roster_rows(rows("DJO", "MUR"), ao) == 2
+    assert roster_rows(rows("DJOKOVIC", "FEDERER"), ao) == 1
+    assert roster_rows(rows("SINNER", "ALCARAZ"), ao) == 0
+    assert roster_splits(None) == []
+
+
+def test_sets_won_column_reads_as_games_not_a_completed_set() -> None:
+    """AO 2016 prints sets won before the games (``DJO 2 3 40 / MUR 0 2 40``)."""
+    from cv.pipeline.score_grammar import BoardRead, RowRead, board_emission_score
+
+    right = ScoreState(((6, 1), (7, 5)), (3, 2), (3, 3), 1)
+    wrong = ScoreState(((6, 1), (7, 5)), (4, 1), (3, 3), 1)
+    read = BoardRead(
+        t=0.0,
+        rows=(RowRead(("2", "3"), "40", "DJO"), RowRead(("0", "2"), "40", "MUR")),
+        serving_row=1,
+    )
+    assert board_emission_score(right, read, sets_won_layout=True) > board_emission_score(
+        wrong, read, sets_won_layout=True
+    )
+    # off by default: the plain layout cannot tell these states apart by the games column
+    assert board_emission_score(right, read) < board_emission_score(
+        right, read, sets_won_layout=True
+    )
+
+
+def test_sets_won_column_seeds_a_late_start() -> None:
+    from cv.pipeline.score_grammar import BoardRead, RowRead, board_seed_states
+
+    read = BoardRead(
+        t=0.0, rows=(RowRead(("2", "3"), "40", "DJO"), RowRead(("0", "2"), "15", "MUR"))
+    )
+    seeds = board_seed_states([read], sets_won_layout=True)
+    assert any(s.sets_won() == (2, 0) and s.games == (3, 2) and s.points == (3, 1) for s in seeds)
+    assert not any(s.sets_won() == (2, 0) and s.games == (3, 2) for s in board_seed_states([read]))
+
+
+def test_roster_keeps_two_letter_surnames_but_not_particles() -> None:
+    from cv.pipeline.score_grammar import ROSTER_MIN_LEN, _name_tokens, roster_rows, roster_splits
+
+    def rows(a, b):
+        return (_name_tokens(a, ROSTER_MIN_LEN), _name_tokens(b, ROSTER_MIN_LEN))
+
+    wu = roster_splits("atp_2026_0807_qf_381_flavio_cobolli_yibing_wu")
+    assert roster_rows(rows("COBOLLI", "Y. WU"), wu) == 2
+    assert roster_rows(rows("COBOLLI", "WUX"), wu) == 1
+    minaur = roster_splits("atp_2025_0418_f_385_alex_de_minaur_alejandro_davidovich_fokina")
+    assert roster_rows(rows("DE JONG", "RUUD"), minaur) == 0
+
+
+def _named_board(
+    top: tuple[str, ...], bottom: tuple[str, ...], p1, p2, names=("TIEN", "SINNER")
+) -> dict:
+    return {
+        "present": True,
+        "rows": [
+            {"name": names[0], "values": list(top), "points": p1},
+            {"name": names[1], "values": list(bottom), "points": p2},
+        ],
+        "serving_row": 1,
+    }
+
+
+def _foreign_opening_reads():
+    """Another match's board (4-6 7-6, 6-6 games) opens the video; this match starts 15 min in."""
+    from cv.pipeline.score_grammar import board_observations, expand_board_reads
+
+    records = [
+        {
+            "i": k,
+            "raw": _named_board(("4", "7", "6"), ("6", "6", "6"), "4", "4", ("DJOKOVIC", "DRAPER")),
+        }
+        for k in (0, 20)
+    ]
+    moment = 900
+    for games, points in (((0,), ("0", "15")), ((0,), ("15", "15")), ((1,), ("0", "0"))):
+        for _ in range(3):
+            records.append({"i": moment, "raw": _named_board((str(games[0]),), ("0",), *points)})
+            moment += 10
+        moment += 30
+    return expand_board_reads(board_observations(records))
+
+
+def test_recovery_jump_leaves_another_matchs_seed() -> None:
+    from cv.pipeline.score_grammar import decode_board
+
+    reads = _foreign_opening_reads()
+    stuck = [s for s in decode_board(reads) if s is not None][-1]
+    path = [s for s in decode_board(reads, jump_penalty=40.0) if s is not None]
+
+    assert stuck.completed  # without jumps the path keeps the other match's sets
+    assert path[-1].completed == () and path[-1].games == (1, 0)
+
+
+def test_known_sets_cover_both_row_orders_and_keep_the_recovered_path() -> None:
+    from cv.pipeline.score_grammar import _known_set_lines, decode_board
+
+    assert _known_set_lines([(6, 1), (6, 2)]) == (((6, 1), (6, 2)), ((1, 6), (2, 6)))
+    assert _known_set_lines(None) is None
+    reads = _foreign_opening_reads()
+    path = [s for s in decode_board(reads, jump_penalty=40.0, known_sets=[(1, 6), (2, 6)]) if s is not None]  # fmt: skip
+
+    assert path[-1].completed == () and path[-1].games == (1, 0)
+
+
+def test_row_point_server_rotates_inside_a_tiebreak() -> None:
+    from cv.pipeline.score_grammar import row_point_server
+
+    row = {"server": "1", "games_1": "6", "games_2": "6", "completed_sets": ""}
+    # first tiebreak point keeps the game server, then the serve changes every two points
+    servers = [row_point_server(row | {"points_1": str(p), "points_2": "0"}) for p in range(6)]
+    assert servers == [1, 2, 2, 1, 1, 2]
+    assert row_point_server(row | {"points_1": "1", "points_2": "0", "point_server": "1"}) == 1
+    assert row_point_server(row | {"points_1": "?", "points_2": "0"}) is None
+    games = {"server": "2", "games_1": "3", "games_2": "2", "points_1": "15", "points_2": "0"}
+    assert row_point_server(games) == 2
+    assert row_point_server(games | {"points_1": "??"}) == 2
+    assert row_point_server(games | {"server": ""}) is None

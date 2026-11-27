@@ -9,11 +9,26 @@ export function lerp(a, b, t) { return a + (b - a) * t; }
 
 // Child scenes are navigable only through their original source's declared roster.
 // They are views within one attempt, never additional picker points.
+// A split-fallback child (one flight of a failed joined component, refit alone) keeps its
+// parent's component index; (component index, local flight) is its key, "<ci>.<local>".
+export function spanKey(entry) {
+  return entry?.split_fallback === true
+    ? `${entry.component_index}.${entry.split_local_flight_index}` : String(entry?.component_index);
+}
+
+// One-based display name of a piece: "2" for component index 1, "2.1" for its split flight 0.
+export function pieceLabel(piece) {
+  if (Number.isInteger(piece)) return String(piece + 1);
+  const match = /^(\d+)\.(\d+)$/.exec(String(piece ?? ''));
+  return match ? `${Number(match[1]) + 1}.${Number(match[2]) + 1}` : String(piece);
+}
+
 export function supportedSpans(source) {
   if (!Array.isArray(source?.component_scenes)) return [];
   const plan = source.original_source_plan;
+  const ordinary = source.component_scenes.filter((entry) => entry?.split_fallback !== true);
   if (!plan?.plan_sha256 || !Array.isArray(plan.components)
-      || source.component_scenes.length !== plan.components.length
+      || ordinary.length !== plan.components.length
       || source.complete_original_source !== false
       || source.continuity_between_components !== false) {
     throw new Error('Invalid original component source');
@@ -24,22 +39,44 @@ export function supportedSpans(source) {
   }
   const seen = new Set();
   const files = new Set();
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   return source.component_scenes.map((entry) => {
     const index = entry.component_index;
-    const spec = plan.components.find((c) => c.component_index === index);
-    if (!Number.isInteger(index) || seen.has(index) || files.has(entry.file) || !spec
+    const split = entry.split_fallback === true;
+    const key = spanKey(entry);
+    const parent = plan.components.find((c) => c.component_index === index);
+    const local = entry.split_local_flight_index;
+    // A split child binds to the consecutive contact pair of its parent at that local flight.
+    const spec = !split ? parent : (parent && Number.isInteger(local) && local >= 0
+      && local < (parent.original_flight_indices?.length || 0)
+      && parent.original_flight_indices.length >= 2
+      && Array.isArray(parent.original_contact_indices)
+      && local + 1 < parent.original_contact_indices.length) ? {
+        original_contact_indices: parent.original_contact_indices.slice(local, local + 2),
+        local_to_original: entry.local_to_original,
+      } : null;
+    const mapping = entry.local_to_original;
+    const splitBound = !split || (spec
+      && entry.split_original_flight_index === parent.original_flight_indices[local]
+      && (entry.span_key === undefined || entry.span_key === key)
+      && same(mapping?.flights, [parent.original_flight_indices[local]])
+      && same(mapping?.contacts, spec.original_contact_indices)
+      && Array.isArray(mapping?.events) && mapping.events.every(Number.isInteger)
+      && (!Array.isArray(parent.local_to_original?.events)
+        || mapping.events.every((e) => parent.local_to_original.events.includes(e))));
+    if (!Number.isInteger(index) || seen.has(key) || files.has(entry.file) || !spec || !splitBound
         || entry.parent_source_key !== source.point
         || entry.count_in_source_denominator !== false
         || !/^[A-Za-z0-9_.-]+\.json$/.test(entry.file || '') || entry.file.includes('..')
-        || JSON.stringify(entry.local_to_original) !== JSON.stringify(spec.local_to_original)) {
+        || (!split && JSON.stringify(entry.local_to_original) !== JSON.stringify(spec.local_to_original))) {
       throw new Error('Invalid source-bound component entry');
     }
-    seen.add(index);
+    seen.add(key);
     files.add(entry.file);
     const indices = spec.original_contact_indices;
     // A component closed by its own ball-track terminal has one original contact
     // and ends on that supplied (still unresolved) ending, not on a contact.
-    const terminal = spec.terminal_track_endpoint;
+    const terminal = split ? null : spec.terminal_track_endpoint;
     const terminalFrame = Number(terminal?.frame);
     if (!Array.isArray(indices) || indices.length < (terminal ? 1 : 2) || indices.some((i, j) =>
       !Number.isInteger(i) || i < 0 || i >= contacts.length
@@ -47,14 +84,16 @@ export function supportedSpans(source) {
       || (terminal && !(Number.isFinite(terminalFrame) && terminalFrame > contacts[indices.at(-1)].frame))) {
       throw new Error('Invalid original contact span');
     }
-    return { ...entry, startFrame: contacts[indices[0]].frame,
+    return { ...entry, key, startFrame: contacts[indices[0]].frame,
       endFrame: terminal ? terminalFrame : contacts[indices.at(-1)].frame,
       available: !entry.held && entry.n_frames > 0 };
-  }).sort((a, b) => a.component_index - b.component_index);
+  }).sort((a, b) => a.component_index - b.component_index
+    || (a.split_fallback === true) - (b.split_fallback === true)
+    || (a.split_local_flight_index ?? 0) - (b.split_local_flight_index ?? 0));
 }
 
 export function componentView(source, entry, child) {
-  const bound = supportedSpans(source).find((row) => row.component_index === entry.component_index);
+  const bound = supportedSpans(source).find((row) => row.key === spanKey(entry));
   const scope = child?.contact_component_scope;
   if (!bound || bound.file !== entry.file || !bound.available
       || child.point !== bound.point || child.match !== source.match
@@ -70,6 +109,10 @@ export function componentView(source, entry, child) {
       || JSON.stringify(child.native_timebase?.native_times_seconds) !== JSON.stringify(source.native_timebase?.native_times_seconds)
       || scope?.plan_sha256 !== source.original_source_plan.plan_sha256
       || scope.component?.component_index !== bound.component_index
+      || (bound.split_fallback === true
+        ? scope.component?.split_local_flight_index !== bound.split_local_flight_index
+          || scope.component?.split_parent_component_index !== bound.component_index
+        : scope.component?.split_local_flight_index !== undefined)
       || JSON.stringify(scope.component?.local_to_original) !== JSON.stringify(bound.local_to_original)
       || child.review_context?.complete_original_source !== false
       || child.per_flight?.complete_point !== false) {
@@ -79,6 +122,8 @@ export function componentView(source, entry, child) {
   // its span. Native video, clock, source identity and gaps belong to the parent.
   const view = { ...child, point: source.point, clip: source.clip,
     component_source: source, selected_component: bound.component_index,
+    // Split children share their parent's component index; the span key tells them apart.
+    ...(bound.split_fallback === true ? { selected_span: bound.key } : {}),
     complete_original_source: false, continuity_between_components: false };
   for (const key of ['frames_base', 'frames_dir', 'frames_pattern', 'frames_available',
     'frames_video', 'frame_range', 'native_timebase', 'fps', 'component_scenes', 'original_source_plan',
@@ -98,10 +143,51 @@ export function componentView(source, entry, child) {
 // fitted, and the overlap is counted), flight segments are renamed to original flight
 // indices, and frames.piece records the owning piece so tubes, ball motion, apexes and net
 // crossings never run across a join. Joins are reported, never bridged.
+// A split-fallback child replaces its parent's (rejected) fit of that one original flight:
+// the parent's samples, flight row, bounces, net hits and projections of that local flight
+// are not drawn, and the child's accepted fit is. A piece is named by its span key
+// ("<ci>.<local>") when it is a split child, by its component index otherwise.
 export function allPiecesView(source, pieces) {
   if (!Array.isArray(pieces) || pieces.length < 2) throw new Error('All-pieces view needs two or more pieces');
+  const pieceOf = (view) => view.selected_span ?? view.selected_component;
   const views = pieces.map(({ entry, child }) => ({ entry, view: componentView(source, entry, child) }))
-    .sort((a, b) => a.view.selected_component - b.view.selected_component);
+    .sort((a, b) => a.view.selected_component - b.view.selected_component
+      || (a.view.selected_span !== undefined) - (b.view.selected_span !== undefined)
+      || (a.entry.split_local_flight_index ?? 0) - (b.entry.split_local_flight_index ?? 0));
+  if (new Set(views.map(({ view }) => String(pieceOf(view)))).size !== views.length) {
+    throw new Error('All-pieces view lists one piece twice');
+  }
+  const localFlight = (segment) => {
+    const match = /^flight_(\d+)$/.exec(segment || '');
+    return match ? Number(match[1]) : null;
+  };
+  // Local flights of each ordinary piece that a drawn split child replaces.
+  const replaced = new Map();
+  for (const { entry, view } of views) {
+    if (view.selected_span === undefined) continue;
+    const ci = view.selected_component;
+    if (!replaced.has(ci)) replaced.set(ci, new Set());
+    replaced.get(ci).add(entry.split_local_flight_index);
+  }
+  const replacedLocal = (view) => (view.selected_span === undefined
+    ? replaced.get(view.selected_component) : undefined) || new Set();
+  // Native frames whose parent samples belong to a replaced flight, per parent view.
+  const replacedFrames = new Map(views.map(({ view }) => {
+    const locals = replacedLocal(view);
+    const f = view.frames;
+    const set = new Set();
+    if (locals.size) {
+      for (let i = 0; i < f.frame.length; i++) {
+        if (locals.has(localFlight(f.segment?.[i]))) set.add(f.frame[i]);
+      }
+    }
+    return [view, set];
+  }));
+  const inReplacedSpan = (view, frame) => {
+    const set = replacedFrames.get(view);
+    if (!set.size || !Number.isFinite(frame)) return false;
+    return frame >= Math.min(...set) && frame <= Math.max(...set);
+  };
   const base = views[0].view;
   const n = base.frames.frame.length;
   const keys = [...new Set(views.flatMap(({ view }) => Object.keys(view.frames)))];
@@ -117,21 +203,24 @@ export function allPiecesView(source, pieces) {
   };
   for (const { entry, view } of views) {
     const f = view.frames;
+    const locals = replacedLocal(view);
     for (let i = 0; i < n; i++) {
       if (f.x[i] == null) continue;
+      if (locals.size && locals.has(localFlight(f.segment?.[i]))) continue;
       if (frames.piece[i] !== null) { overlapFrames++; continue; }
       for (const key of keys) if (key !== 'frame' && key !== 't') frames[key][i] = f[key]?.[i] ?? null;
       frames.segment[i] = f.segment ? flightName(entry.local_to_original, f.segment[i]) : null;
-      frames.piece[i] = view.selected_component;
+      frames.piece[i] = pieceOf(view);
       if (frames.t[i] == null) frames.t[i] = f.t[i];
     }
   }
   const tagged = (rows, view, extra = () => ({})) => (rows || []).map((row) => ({
-    ...row, piece: view.selected_component, ...extra(row) }));
+    ...row, piece: pieceOf(view), ...extra(row) }));
   const contacts = views.flatMap(({ entry, view }) => tagged(view.contacts, view, (row) => (
     Number.isInteger(entry.local_to_original?.contacts?.[row.index])
       ? { index: entry.local_to_original.contacts[row.index] } : {})));
-  const bounces = views.flatMap(({ entry, view }) => tagged(view.bounces, view, (row) => (
+  const bounces = views.flatMap(({ entry, view }) => tagged((view.bounces || []).filter((row) =>
+    !replacedLocal(view).has(localFlight(row.segment))), view, (row) => (
     { segment: flightName(entry.local_to_original, row.segment) })));
   const unique = (rows, key) => {
     const seen = new Set();
@@ -139,8 +228,9 @@ export function allPiecesView(source, pieces) {
   };
   const events = (name) => unique(views.flatMap(({ view }) => view[name] || []),
     (row) => `${row.event_type}|${row.frame}`);
-  const flights = views.flatMap(({ entry, view }) => (view.per_flight?.flights || []).map((row) => ({
-    ...row, piece: view.selected_component,
+  const flights = views.flatMap(({ entry, view }) => (view.per_flight?.flights || [])
+    .filter((row) => !replacedLocal(view).has(row.flight_index)).map((row) => ({
+    ...row, piece: pieceOf(view),
     flight_index: entry.local_to_original?.flights?.[row.flight_index] ?? row.flight_index })))
     .sort((a, b) => a.flight_index - b.flight_index);
   const sum = (pick) => views.reduce((total, { view }) => total + (Number(pick(view)) || 0), 0);
@@ -150,7 +240,7 @@ export function allPiecesView(source, pieces) {
     for (let i = 0; i < n; i++) if (frames.piece[i] === piece) { if (first < 0) first = i; last = i; }
     return { piece, first, last };
   };
-  const extents = views.map(({ view }) => extent(view.selected_component))
+  const extents = views.map(({ view }) => extent(pieceOf(view)))
     .filter((row) => row.first >= 0).sort((a, b) => a.first - b.first);
   const sample = (i) => ({ frame: frames.frame[i], t: frames.t[i], x: frames.x[i], y: frames.y[i], z: frames.z[i] });
   const joins = extents.slice(1).map((next, k) => ({
@@ -166,14 +256,16 @@ export function allPiecesView(source, pieces) {
     ...base.video_overlay,
     frames: (base.video_overlay.frames || []).map((row, i) => {
       const owner = views.find(({ view }) => view.video_overlay?.frames?.[i]?.frame === row.frame
-        && view.video_overlay.frames[i].fitted_projection != null);
+        && view.video_overlay.frames[i].fitted_projection != null
+        && !replacedFrames.get(view).has(row.frame));
       return owner ? owner.view.video_overlay.frames[i] : row;
     }),
   };
   return {
     ...base,
     frames, contacts, bounces,
-    net_collisions: views.flatMap(({ view }) => tagged(view.net_collisions, view)),
+    net_collisions: views.flatMap(({ view }) => tagged((view.net_collisions || [])
+      .filter((row) => !inReplacedSpan(view, row.frame)), view)),
     alternates: views.flatMap(({ view }) => view.alternates || []),
     labeled_events: events('labeled_events'),
     observed_events: events('observed_events'),
@@ -184,6 +276,7 @@ export function allPiecesView(source, pieces) {
     video_overlay: overlay,
     selected_component: 'all',
     all_pieces: views.map(({ entry, view }) => ({ component_index: view.selected_component,
+      ...(view.selected_span !== undefined ? { key: view.selected_span, split_fallback: true } : {}),
       flights: entry.local_to_original?.flights || [], file: entry.file })),
     piece_joins: joins,
     piece_overlap_frames: overlapFrames,
@@ -568,10 +661,10 @@ export function makeSinglesNetHeightFn(
   postOffset = 0.914,
 ) {
   const geometry = singlesNetGeometry(courtWidth, singlesInset, postOffset);
-  const insideNet = makeNetHeightFn(geometry.width, centerH, postH);
   return function (x) {
     if (x < geometry.xMin - 1e-9 || x > geometry.xMax + 1e-9) return 0;
-    return insideNet(x - geometry.xMin);
+    const ratio = clamp(Math.abs(x - courtWidth / 2) / (geometry.width / 2), 0, 1);
+    return lerp(centerH, postH, ratio * ratio);
   };
 }
 
@@ -984,6 +1077,38 @@ export function bestEffortFlights(layer, doc) {
     }));
 }
 
+// URL of the match's data-version layer: the dataset explorer links it beside its viewer
+// links (OUTPUT/data_version/<match>.json, viewer at OUTPUT/matches/<match>/). The records
+// are kept outside the match folder (cv.pipeline.data_version.record_dir); null without points.
+export function dataVersionLayerUrl(index) {
+  const key = String(((index && index.points) || [])[0]?.key || '');
+  const match = key.split('__')[0];
+  return match ? `../../data_version/${encodeURIComponent(match)}.json` : null;
+}
+
+// Known-issue flags of one flight from the data-version layer (dataVersionLayerUrl,
+// cv.pipeline.data_version): {issue id: status}, matched on the attempt key (component docs
+// share their attempt) and the flight's start frame (within 0.02 frames).
+export function flightIssues(layer, doc, startFrame) {
+  if (!layer || !layer.flights || !doc || !Number.isFinite(Number(startFrame))) return {};
+  const key = String(doc.point || '');
+  const rows = layer.flights[key] || layer.flights[key.replace(/__component_\d+$/, '')] || {};
+  for (const [frame, issues] of Object.entries(rows)) {
+    if (Math.abs(Number(frame) - Number(startFrame)) < 0.02) return issues;
+  }
+  return {};
+}
+
+// Match-level issues of the layer worth showing (open, under investigation, or cured), as
+// [id, {title, severity, status, applies_to}] pairs, open first.
+export function matchIssues(layer) {
+  if (!layer || !layer.issues) return [];
+  const order = { affected: 0, exposed: 1, cured: 2 };
+  return Object.entries(layer.issues)
+    .filter(([, issue]) => issue.status in order)
+    .sort((a, b) => order[a[1].status] - order[b[1].status] || a[0].localeCompare(b[0]));
+}
+
 // Zero-padded broadcast frame filename, e.g. (6, "f_%04d.jpg") -> "f_0006.jpg".
 export function frameFileName(n, pattern) {
   const m = (pattern || "f_%04d.jpg").match(/%0(\d+)d/);
@@ -1315,7 +1440,7 @@ export function stepReview(entries, file, flightId, direction) {
 
 // dual-mode export: usable as an ES module in the browser AND grabbable by the Node VM test.
 const _api = {
-  clamp, lerp, supportedSpans, componentView, allPiecesView, observedBallLegend, reconstructionStatus, resolvePointRequest, currentCohortLabel, currentAttemptGroup, currentAttempts, currentHeldAttempts, currentSelectionLabel, nativeContextSummary, courtToWorld, courtVectorToWorld,
+  clamp, lerp, spanKey, pieceLabel, supportedSpans, componentView, allPiecesView, observedBallLegend, reconstructionStatus, resolvePointRequest, currentCohortLabel, currentAttemptGroup, currentAttempts, currentHeldAttempts, currentSelectionLabel, nativeContextSummary, courtToWorld, courtVectorToWorld,
   TRUE_BALL_RADIUS_M, FLIGHT_BALL_RADIUS_M, ballPresentation,
   splitRuns, gapBridges, metricRange, ramp, findApexes, netCrossings,
   singlesNetGeometry, makeSinglesNetHeightFn,
@@ -1323,7 +1448,7 @@ const _api = {
   sliceDocumentToShot, reviewPhase, trajectoryRuns, retierClass, reviewCaption, playerAtTime, skeletonAtTime, expandSkeletons, POSE_STATUS_WEIGHT,
   contactClass, trailAlpha,
   isLongPoint, shouldFollow,
-  firstBallTime, frameNumberAtTime, nativeFrameAtTime, nativeTimeForFrame, bestEffortFlights, frameFileName, frameUrl, frameVideo, frameVideoTime, diagnosticScore, orderPoints,
+  firstBallTime, frameNumberAtTime, nativeFrameAtTime, nativeTimeForFrame, bestEffortFlights, dataVersionLayerUrl, flightIssues, matchIssues, frameFileName, frameUrl, frameVideo, frameVideoTime, diagnosticScore, orderPoints,
   defaultPoint, matchTag, scoreShort, pointLabel, shortPlayerName, playerLabel, projectCamera, flightReviewChoices,
   auditSetForPanel, entryAuditSet, isErrorThemeFlight, matchIdentity, overlayUserUnits,
   flightEntriesForSet, searchFlightEntries, matchChoices, attemptChoices, armChips,

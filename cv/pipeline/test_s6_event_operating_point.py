@@ -95,3 +95,59 @@ def test_the_key_stays_absent_unless_the_policy_declares_it() -> None:
     ] == "off"
     with pytest.raises(ValueError, match="finite probability"):
         shared_settings(policy | {"automatic_event_operating_point": "on"})
+
+
+def test_fps_band_floor_reads_each_rows_own_frame_rate() -> None:
+    import json
+
+    floor = event_operating_point("fps_bands_s5_cadence_v1")
+    json.dumps(floor, allow_nan=False)  # a census records the declaration
+    rows = [
+        band_row(0.82, location={"fps": 25.0}),  # 25-30 band floor 0.80 -> restated
+        band_row(0.82, location={"fps": 50.0}),  # 50 band floor 0.85 -> stays
+        band_row(0.86, location={"fps": 50.0}),  # -> restated
+        band_row(0.94, location={"fps": 59.94}),  # 60 band keeps 0.952 -> stays
+        band_row(0.96, location={"fps": 59.94}),  # -> restated
+    ]
+    output, census = restate(rows, floor)
+    assert [r["abstain"] for r in output] == [False, True, False, True, False]
+    assert census["restated_rows"] == 3
+    assert output[2][RESTATEMENT_FIELD]["declared_floor"] == 0.85
+    assert output[2][RESTATEMENT_FIELD]["declared_policy"] == "fps_bands_s5_cadence_v1"
+    # The raw policy string reaches the same result (event_spotter_union passes it directly).
+    assert restate(deepcopy(rows), "fps_bands_s5_cadence_v1")[0] == output
+
+
+def test_fps_band_floor_refuses_a_row_without_its_frame_rate() -> None:
+    with pytest.raises(ValueError, match="location.fps"):
+        restate([band_row(0.9)], event_operating_point("fps_bands_s5_cadence_v1"))
+
+
+def test_unknown_named_floor_is_refused() -> None:
+    with pytest.raises(ValueError):
+        event_operating_point("fps_bands_unknown")
+
+
+def test_t2_far_events_floors_are_the_frozen_calibration() -> None:
+    rows = [
+        band_row(0.72, location={"fps": 25.0}),  # 25-30 band floor 0.70 -> restated
+        band_row(0.96, location={"fps": 50.0}),  # 50 band floor 0.97 -> stays
+        band_row(0.975, location={"fps": 50.0}),  # -> restated
+        band_row(0.975, location={"fps": 59.94}),  # 60 band floor 0.98 -> stays
+        band_row(0.985, location={"fps": 59.94}),  # -> restated
+    ]
+    output, census = restate(rows, "t2_far_events_v1")
+    assert [r["abstain"] for r in output] == [False, True, False, True, False]
+    assert census["restated_rows"] == 3
+
+
+def test_t2_far_events_l2_floors_are_the_l2_only_calibration() -> None:
+    rows = [
+        band_row(0.72, location={"fps": 25.0}),  # 25-30 band floor 0.70 -> restated
+        band_row(0.45, location={"fps": 50.0}),  # 50 band floor 0.50 -> stays
+        band_row(0.55, location={"fps": 50.0}),  # -> restated
+        band_row(0.75, location={"fps": 59.94}),  # 60 band floor 0.80 -> stays
+        band_row(0.85, location={"fps": 59.94}),  # -> restated
+    ]
+    output, census = restate(rows, "t2_far_events_l2_v1")
+    assert [r["abstain"] for r in output] == [False, True, False, True, False]

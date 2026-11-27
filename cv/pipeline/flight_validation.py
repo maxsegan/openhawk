@@ -85,7 +85,7 @@ import os
 
 import numpy as np
 
-from cv.pipeline import point_end_tag
+from cv.pipeline import point_end_tag, s6_emitted_states
 
 SCHEMA = "flight_validation_v1"
 #: 3.5 m (owner example) tagged two correct opened-panel serves fitted at 3.57-3.60 m. The floor is
@@ -308,14 +308,9 @@ def foot_reach(cameras: dict, boxes: dict, frame: float, xyz) -> dict | None:
 
 
 def _dense(result: dict) -> dict:
-    found = {}
-    for component in result.get("component_results") or []:
-        measurement = (component.get("result") or {}).get("measurement") or {}
-        for flight in measurement.get("dense_flights") or []:
-            found.setdefault(round(float(flight["start_frame"])), flight)
-    for flight in (result.get("measurement") or {}).get("dense_flights") or []:
-        found.setdefault(round(float(flight["start_frame"])), flight)
-    return found
+    """Dense states by rounded start frame; a verdict flight's own emitting scene wins (a
+    split-fallback slot reads the split child's fit, not the component's rejected one)."""
+    return s6_emitted_states.emitted_by_start(result)
 
 
 def _velocity(dense: dict | None, at: str) -> np.ndarray | None:

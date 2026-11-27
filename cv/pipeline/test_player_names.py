@@ -219,3 +219,216 @@ def test_metadata_tiebreak_length_sets_the_following_set():
     assert names.changeover_counts([seen, row])[1] == 7 + 1
     assert names.changeover_counts([seen, row], {1: 12})[1] == 7 + 1
     assert names.changeover_counts([seen, row], {1: 22})[1] == 7 + 3
+
+
+def test_v2_serverless_score_still_places_ends(monkeypatch):
+    rows = ledger_rows()
+    sides = serve_sides(rows)
+    rows[4]["server"] = ""
+    legacy = names.resolve(MATCH, rows, sides, METADATA, policy_v2=False)
+    result = names.resolve(MATCH, rows, sides, METADATA, policy_v2=True)
+    e = result["attempts"]["5"]
+    assert legacy["attempts"]["5"]["near"] is None
+    assert e["near"] == "Elena Rybakina"
+    assert e["server"] is None and e["server_side"] is None
+    assert e["source"] == "propagated"
+    monkeypatch.setenv(names.ENV_V2, "off")
+    assert names.resolve(MATCH, rows, sides, METADATA) == legacy
+    monkeypatch.delenv(names.ENV_V2, raising=False)
+    assert names.resolve(MATCH, rows, sides, METADATA)["policy"] == "player_identity_v3"
+
+
+def test_v2_regular_score_is_not_a_tiebreak():
+    row = dict(ledger_rows()[0], games_1="7", games_2="5", points_1="30", points_2="0")
+    assert names.changeover_counts([row], policy_v2=True)[1] == 11
+    assert names.changeover_counts([row], policy_v2=False)[1] == 16
+
+
+def board_reads(first="SABALENKA", second="RYBAKINA", n=12):
+    return [
+        {
+            "raw": {
+                "present": True,
+                "rows": [{"name": first, "values": ["0"]}, {"name": second, "values": ["0"]}],
+            }
+        }
+        for _ in range(n)
+    ]
+
+
+def test_v2_board_names_anchor_unsettled_score_order():
+    rows = [dict(r, set_number="1", completed_sets="") for r in ledger_rows()]
+    sides = serve_sides(rows)
+    assert names.resolve(MATCH, rows, sides, METADATA, policy_v2=False)["status"] == "unresolved"
+    result = names.resolve(
+        MATCH,
+        rows,
+        sides,
+        METADATA,
+        policy_v2=True,
+        board_records=board_reads("RYBAKINA", "SABALENKA"),
+    )
+    assert result["row_anchor"]["source"] == "scoreboard_names"
+    assert result["attempts"]["1"]["near"] == "Elena Rybakina"
+    assert result["row_names"] == {"1": "Elena Rybakina", "2": "Aryna Sabalenka"}
+
+
+def test_v2_name_anchor_abstains_on_sparse_ambiguous_and_conflicting_reads():
+    assert (
+        names.scoreboard_row_anchor(board_reads(n=9), ("Aryna Sabalenka", "Elena Rybakina"))[
+            "order"
+        ]
+        is None
+    )
+    assert (
+        names.scoreboard_row_anchor(
+            board_reads("WILLIAMS", "WILLIAMS"), ("Serena Williams", "Venus Williams")
+        )["order"]
+        is None
+    )
+    ambiguous = board_reads() + board_reads("RYBAKINA", "SABALENKA", 3)
+    assert (
+        names.scoreboard_row_anchor(ambiguous, ("Aryna Sabalenka", "Elena Rybakina"))["order"]
+        is None
+    )
+    conflicting = names.resolve(
+        MATCH,
+        ledger_rows(),
+        serve_sides(ledger_rows()),
+        METADATA,
+        policy_v2=True,
+        board_records=board_reads(),
+    )
+    assert conflicting["row_names"] is None
+    assert conflicting["row_anchor"]["source"] == "scoreboard_name_score_conflict"
+    assert (
+        names.scoreboard_row_anchor(
+            board_reads("I. SWIATEK", "GARCIA"), ("Iga Świątek", "Caroline Garcia")
+        )["order"]
+        == "row1_winner"
+    )
+
+
+def test_v2_set_anchor_recovers_only_supported_sets():
+    rows1 = ledger_rows()
+    rows2 = [
+        dict(
+            r,
+            pt=str(int(r["pt"]) + 16),
+            set_number="3",
+            completed_sets="6-4;3-6",
+            point_index=str(int(r["pt"]) + 16),
+        )
+        for r in ledger_rows()
+    ]
+    rows = rows1 + rows2
+    sides = serve_sides(rows)
+    for row in rows2:
+        pt = int(row["pt"])
+        sides[pt] = "far" if sides[pt] == "near" else "near"
+    old = names.resolve(MATCH, rows, sides, METADATA, policy_v2=False)
+    assert old["status"] == "unresolved"
+    result = names.resolve(MATCH, rows, sides, METADATA, policy_v2=True)
+    assert result["status"] == "named"
+    assert result["attempts"]["1"]["side_anchor_scope"] == "set"
+    assert result["counts"]["direct"] == 32
+    assert result["set_side_anchors"]["2"]["start"] != result["set_side_anchors"]["3"]["start"]
+    # Six repeated attempts from one game cannot establish a local set anchor.
+    same_game = [dict(r, games_1="0", games_2="0") for r in rows]
+    weak = names.resolve(MATCH, same_game, sides, METADATA, policy_v2=True)
+    assert not weak["set_side_anchors"]
+
+
+def test_v2_name_anchor_uses_decoder_eligible_rows():
+    invalid = board_reads(n=90)
+    for record in invalid:
+        for row in record["raw"]["rows"]:
+            row["values"] = []
+    valid = board_reads("RYBAKINA", "SABALENKA", 10)
+    anchor = names.scoreboard_row_anchor(invalid + valid, ("Aryna Sabalenka", "Elena Rybakina"))
+    assert anchor["order"] == "row1_loser"
+    assert anchor["paired_reads"] == 10
+    rows = ledger_rows()
+    rows[0]["server"] = " 1 "
+    assert names.placements(rows)[1]["server_row"] == 1
+
+
+def test_point_server_row_turns_tiebreak_game_server_into_point_server():
+    row = {"server": "1", "games_1": "6", "games_2": "6", "points_1": "0", "points_2": "0"}
+    servers = []
+    for played in range(6):
+        row = {**row, "points_1": str(played), "points_2": "0"}
+        servers.append(names.point_server_row(row, tiebreak_server=True))
+    assert servers == [1, 2, 2, 1, 1, 2]
+    assert names.point_server_row({**row, "points_1": "1"}) == 1  # published reading
+    assert names.point_server_row({**row, "games_1": "5", "points_1": "1"}, True) == 1
+    assert names.point_server_row({"server": ""}, True) is None
+
+
+def test_row_violates_rejects_scores_outside_the_metadata_match():
+    final = names.parse_sets(METADATA["score"])  # winner first: 4-6 6-3 6-4
+    row = {**SET2, "games_1": "3", "games_2": "2"}  # row 1 (Rybakina) won the first set 6-4
+    assert not names.row_violates(row, final, "row1_loser")
+    assert names.row_violates(row, final, "row1_winner")
+    assert names.row_violates({**row, "games_1": "7"}, final, "row1_loser")
+    assert names.row_violates({**row, "set_number": "4"}, final, "row1_loser")
+
+
+def _reads(marks):
+    """One board picture per second, with the serving dot on ``marks[t]``."""
+    return [
+        {
+            "i": t,
+            "raw": {
+                "present": True,
+                "rows": [
+                    {"name": "RYBAKINA", "values": ["4", "0"], "points": "0"},
+                    {"name": "SABALENKA", "values": ["6", "0"], "points": "0"},
+                ],
+                "serving_row": mark,
+            },
+        }
+        for t, mark in enumerate(marks)
+    ]
+
+
+def test_server_indicator_agreement_compares_ledger_server_with_board_dot():
+    rows = ledger_rows()
+    for index, row in enumerate(rows):
+        row["rally_t_start"] = str(10 * index + 1)
+    marks = [int(rows[min(t // 10, len(rows) - 1)]["server"]) for t in range(10 * len(rows))]
+    agreement = names.server_indicator_agreement(rows, _reads(marks))
+    assert agreement["compared"] == len(rows) and agreement["agreement"] == 1.0
+    stale = [3 - m for m in marks]
+    flipped = names.server_indicator_agreement(rows, _reads(stale))
+    assert flipped["agreement"] == 0.0
+    assert flipped["attempts"][1] is False
+
+
+def test_v3_withholds_set_anchors_when_board_dot_contradicts_the_server():
+    set2 = ledger_rows()
+    set3 = [
+        {**row, "pt": str(int(row["pt"]) + 16), "point_index": str(int(row["pt"]) + 16),
+         "set_number": "3", "completed_sets": "6-4;3-6"}
+        for row in set2
+    ]  # fmt: skip
+    rows = set2 + set3
+    for index, row in enumerate(rows):
+        row["rally_t_start"] = str(10 * index + 1)
+    # The two sets' serves disagree on the start bit, so only set-local anchors can name.
+    sides = {**serve_sides(rows[:16]), **serve_sides(rows[16:], row1_near_at_start=False)}
+    sides = {pt: side for pt, side in sides.items() if pt <= 16 or pt > 16}
+    good = [int(rows[min(t // 10, len(rows) - 1)]["server"]) for t in range(10 * len(rows))]
+    v2 = names.resolve(MATCH, rows, sides, METADATA, policy_v2=True, board_records=_reads(good))
+    assert v2["side_anchor"]["row1_near_at_match_start"] is None and v2["set_side_anchors"]
+    trusted = names.resolve(
+        MATCH, rows, sides, METADATA, policy_v2=True, guards=True, board_records=_reads(good)
+    )
+    assert trusted["server_indicator"]["trusted"] and trusted["set_side_anchors"]
+    stale = [3 - mark for mark in good]
+    report = names.resolve(
+        MATCH, rows, sides, METADATA, policy_v2=True, guards=True, board_records=_reads(stale)
+    )
+    assert report["server_indicator"]["trusted"] is False
+    assert report["set_side_anchors"] == {}
+    assert all(entry["near"] is None for entry in report["attempts"].values())

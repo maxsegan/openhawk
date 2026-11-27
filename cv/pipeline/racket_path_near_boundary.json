@@ -1,0 +1,59 @@
+{
+ "keys": [
+  "el20",
+  "el_pre20",
+  "lb",
+  "lw",
+  "fin",
+  "rise",
+  "vz5"
+ ],
+ "median": [
+  2.21,
+  2.1093409490249653,
+  4.171143147018014,
+  4.885323992019087,
+  0.1077,
+  0.047850000000000004,
+  0.8880000000000001
+ ],
+ "mean": [
+  1.7355491024287222,
+  1.6774953375721726,
+  3.867677414564849,
+  4.304584313050467,
+  0.08674350580781415,
+  0.036066473072861635,
+  0.763548046462513
+ ],
+ "scale": [
+  1.4648570924172255,
+  1.4620286327481378,
+  2.4689914087440523,
+  2.838713124428973,
+  0.11988291478460722,
+  0.11496884349429219,
+  0.6018874919896412
+ ],
+ "coef": [
+  0.4242540736802779,
+  0.4705342481938141,
+  0.3704958159348124,
+  0.8037810071303907,
+  0.3139626868292913,
+  0.28302020917703224,
+  0.4821701454592332
+ ],
+ "intercept": 3.6244934943495593,
+ "what": "racket_path near boundary: p(topspin) = logistic over standardised boundary_features (missing inputs take the fit median)",
+ "version": "near_boundary_r8",
+ "provenance": {
+  "labels": "golden set fit part (owner gold x3, p6 judges agreed silver x1)",
+  "split": "processed/racket-path-r8-20261021/golden/SPLIT.json (fit matches only)",
+  "feature_set": "N2",
+  "C": 0.03,
+  "n": 947,
+  "topspin": 823,
+  "readers": "near: LOMO readings on dev sets, product readings on finals"
+ }
+}

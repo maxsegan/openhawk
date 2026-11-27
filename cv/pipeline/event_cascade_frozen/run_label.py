@@ -217,6 +217,9 @@ def openrouter(model: str, parts: list[dict], max_tokens: int,
         headers["Authorization"] = "Bearer EMPTY"
         body.pop("usage", None)
     else:
+        from cv.pipeline.openrouter_guard import check_model  # noqa: PLC0415
+
+        check_model(model)  # owner 2026-10-21: never Claude, OpenAI or Gemini via OpenRouter
         url = URL
         headers["Authorization"] = f"Bearer {key()}"
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)

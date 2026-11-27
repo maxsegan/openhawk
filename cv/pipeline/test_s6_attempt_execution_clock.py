@@ -30,7 +30,7 @@ def test_seed_failure_fallback_starts_on_the_budget_clock(tmp_path, monkeypatch)
     monkeypatch.setattr(execution.subprocess, "Popen", Process)
     monkeypatch.setattr(candidate_attempts, "should_fallback_to_components", lambda *a: True)
     monkeypatch.setattr(s6_component_scope, "active", lambda attempt: False)
-    monkeypatch.setattr(components, "as_unresolved_source", lambda packet: packet)
+    monkeypatch.setattr(components, "as_unresolved_source", lambda packet, *a, **k: packet)
     seen = {}
 
     def run_source(row, output, policy, remaining, **kwargs):

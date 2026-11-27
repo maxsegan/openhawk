@@ -787,6 +787,8 @@ ADOPTED = {
     # bounce. AL +1, none lost, no extra. Rollback: delete this line.
     "abstained_interior_ground": "ambiguous",
     "exit_partial_endings": "on",
+    # Terminal recovery 2026-10-25 (s6_terminal_recovery/REPORT.md). Rollback: delete this line.
+    "terminal_latent_grounds": "on",
     # Ceiling v2 2026-09-29: refine the camera once, refit off-paint courts, hold runs still off
     # the paint. Panel D AL/AA +1; Rome refused pieces recovered. Rollback: delete both lines.
     "near_baseline_refinement_once": "on",

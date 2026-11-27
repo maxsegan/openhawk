@@ -12,5 +12,6 @@ package-relative; no line of logic changed. Sources:
 - ``trace``, ``trace_from_track``: ``$TENNIS_DATA_ROOT/processed/vlm_event_benchmark_v1/scripts``.
 
 ``test_event_cascade_frozen.py`` checks the copies against their sources where those
-still exist, and that a rendered candidate is byte-identical to the recorded evidence.
+still exist (``fairlib``/``run_label`` at their declared baseline commit, before the
+labeller-benchmark harness edits), and that a rendered candidate is byte-identical to the recorded evidence.
 """

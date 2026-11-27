@@ -23,6 +23,7 @@ published acceptance rather than restating it more loosely.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import Sequence
 
@@ -42,6 +43,8 @@ from cv.experiments.connected_shooting.physical_compatibility import crossings, 
 from cv.pipeline import trajectory_contract
 from cv.validation.flight_gate_audit import BOUNCE_GRADED_SIGMA_MULTIPLE
 from cv.pipeline import net_cord_response as _net_cord
+from cv.pipeline import s6_interior_latent_ground as _interior_latent
+from cv.pipeline import s6_terminal_latent_grounds as _terminal_latent
 
 
 def _tape_band(xyz) -> bool:
@@ -195,6 +198,71 @@ class Thresholds:
             # Omitted while off, so every existing threshold receipt is unchanged.
             **({"unknown_origin_start_box": True} if self.unknown_origin_start_box else {}),
         }
+
+
+CONTACT_GROUND_MERGE_ENV = "TENNIS_S6_CONTACT_GROUND_MERGE"
+CONTACT_GROUND_MERGE_REACH_M = 2.5
+CONTACT_GROUND_MERGE_TAIL_FRAMES = 6.0
+CONTACT_GROUND_MERGE_TAIL_RMS_PX = 10.0
+
+
+def contact_ground_merge_enabled() -> bool:
+    """al-ceiling (2026-10-26), default off: a modelled ground touch at the next contact.
+
+    A low pickup or half-volley puts the modelled ball on the ground within the bounce
+    timing tolerance of the contact that ends the flight. At native cadence that touch and
+    the contact are the same instant: the label cannot carry a separate bounce there, and
+    the fitted path up to the contact is unchanged by calling it one or the other.
+    """
+    return os.environ.get(CONTACT_GROUND_MERGE_ENV, "off") == "on"
+
+
+def contact_adjacent_ground_count(row: dict, tolerance_frames: float) -> int:
+    """Modelled ground touches no label claims, within tolerance of a contact end.
+
+    Counted only when the modelled count exceeds the supplied count, the flight ends at a
+    struck contact (not a terminal ground/net/boundary ending), and the touch is not the
+    modelled partner of a supplied bounce.
+    """
+    if not contact_ground_merge_enabled() or row.get("terminal"):
+        return 0
+    frames = row.get("modeled_bounce_frames") or []
+    excess = row["modeled_bounce_count"] - row["supplied_bounce_count"]
+    if excess <= 0 or not frames:
+        return 0
+    # A struck end contact within reach of its player: a bounce mistaken for a contact
+    # (no racket near it) keeps its ground count.
+    ends_at_contact = any(
+        entry.get("end") == "end"
+        and entry.get("kind") == "contact"
+        and entry.get("root_to_contact_m") is not None
+        and float(entry["root_to_contact_m"]) <= CONTACT_GROUND_MERGE_REACH_M
+        for entry in row.get("contacts") or []
+    )
+    if not ends_at_contact:
+        return 0
+    # The model must still be on the ball when it reaches the ground: a path that sinks
+    # under a hip-height ball in the last frames before the contact is a depth/height
+    # error, not a pickup.
+    tail = row.get("pre_contact_tail_rms_px")
+    if (
+        tail is None
+        or int(row.get("pre_contact_tail_rows") or 0) < 2
+        or float(tail) > CONTACT_GROUND_MERGE_TAIL_RMS_PX
+    ):
+        return 0
+    end = float(row["end_frame"])
+    paired = {
+        round(float(entry["modeled_frame"]), 6)
+        for entry in row.get("bounce_witness") or []
+        if entry.get("modeled_frame") is not None
+    }
+    near = [
+        frame
+        for frame in frames
+        if abs(end - frame) <= tolerance_frames and round(frame, 6) not in paired
+    ]
+    return min(len(near), excess)
 
 
 def net_ending_labeled(ending_kind: str | None) -> bool:
@@ -495,6 +563,103 @@ def _flight_queries(start: float, end: float, native: np.ndarray, fps: float) ->
     return np.unique(np.r_[queries, dense])
 
 
+#: al-ceiling (2026-10-26), default off: ``TENNIS_S6_FLIGHT_RMS_SCOPE=in_flight`` scores the
+#: flight reprojection gate on the flight's own training rows when the flight also owns rows
+#: after its modelled end (the final flight's dead-ball context: the ball after the terminal
+#: bounce runs into a player, a fence or a cut, which the flight's model never claims). The
+#: bounce, window and ending checks are unchanged; the legacy aggregate stays in the receipt.
+FLIGHT_RMS_SCOPE_ENV = "TENNIS_S6_FLIGHT_RMS_SCOPE"
+FLIGHT_RMS_SCOPE_IN_FLIGHT = "in_flight"
+
+
+def _in_flight_gate_rms(row: dict) -> float | None:
+    """In-flight training rms for the gate, or None (switch off / no after-flight rows)."""
+    import os
+
+    mode = os.environ.get(FLIGHT_RMS_SCOPE_ENV, "legacy")
+    if mode in ("", "legacy", "off"):
+        return None
+    if mode != FLIGHT_RMS_SCOPE_IN_FLIGHT:
+        raise ValueError(f"unsupported {FLIGHT_RMS_SCOPE_ENV}={mode!r}")
+    scopes = (row.get("projection_scope_diagnostics") or {}).get("scopes") or {}
+    after = (scopes.get("after_flight") or {}).get("training") or {}
+    inside = (scopes.get("in_flight") or {}).get("training") or {}
+    if not after.get("pictures") or inside.get("rms_px") is None:
+        return None
+    return float(inside["rms_px"])
+
+
+#: al-recovery (2026-10-28), default off: ``TENNIS_S6_OFF_MODEL_RUNS=trim``. On L1 the largest
+#: attempted AL-loss class is the automatic ball sitting on another object for a few frames (a
+#: player's shoes or legs next to a contact, a person or the crowd while the ball is out of
+#: view). Where the model follows the ball everywhere else, those few rows alone fail the 16 px
+#: reprojection gate and the event windows. With the switch on, a flight's training rows that
+#: sit far off its own model (more than ``OFF_MODEL_MIN_PX`` and ``OFF_MODEL_MEDIAN_FACTOR``
+#: times the flight's median residual) are left out of the reprojection gate and the directional
+#: windows, but only when they are a small minority (at most ``OFF_MODEL_MAX_ROWS`` rows and
+#: ``OFF_MODEL_MAX_FRACTION`` of the flight) and the kept rows still span the flight (at least
+#: ``OFF_MODEL_MIN_KEPT`` rows, some in its first and its last third). The fit is unchanged; every
+#: other check is unchanged; the legacy rms and the trimmed frames stay in the receipt.
+OFF_MODEL_RUNS_ENV = "TENNIS_S6_OFF_MODEL_RUNS"
+OFF_MODEL_RUNS_TRIM = "trim"
+OFF_MODEL_MIN_PX = 40.0
+OFF_MODEL_MEDIAN_FACTOR = 6.0
+OFF_MODEL_MAX_ROWS = 6
+OFF_MODEL_MAX_FRACTION = 0.15
+OFF_MODEL_MIN_KEPT = 10
+
+
+def off_model_trim_enabled() -> bool:
+    mode = os.environ.get(OFF_MODEL_RUNS_ENV, "off")
+    if mode in ("", "off"):
+        return False
+    if mode != OFF_MODEL_RUNS_TRIM:
+        raise ValueError(f"unsupported {OFF_MODEL_RUNS_ENV}={mode!r}")
+    return True
+
+
+def off_model_trim(rows: Sequence[dict], start: float, end: float) -> dict | None:
+    """Training rows of one flight to leave out of its pixel gates, or why none are.
+
+    ``rows`` are the flight's training projection rows (``frame``, ``error_px``). Returns None
+    when no row is off the model; otherwise a receipt whose ``applied`` says whether the
+    off-model rows are few enough, and the kept rows wide enough, to be left out.
+    """
+    errors = [float(row["error_px"]) for row in rows]
+    if not errors:
+        return None
+    median = float(np.median(errors))
+    threshold = max(OFF_MODEL_MIN_PX, OFF_MODEL_MEDIAN_FACTOR * median)
+    off = sorted(float(row["frame"]) for row in rows if float(row["error_px"]) > threshold)
+    if not off:
+        return None
+    kept = [row for row in rows if float(row["error_px"]) <= threshold]
+    receipt = {
+        "mode": OFF_MODEL_RUNS_TRIM,
+        "threshold_px": threshold,
+        "median_px": median,
+        "frames": off,
+        "rows": len(errors),
+        "legacy_rms_px": _rms(errors),
+        "trimmed_rms_px": _rms([float(row["error_px"]) for row in kept]),
+    }
+    allowed = min(OFF_MODEL_MAX_ROWS, int(np.floor(OFF_MODEL_MAX_FRACTION * len(errors))))
+    span = float(end) - float(start)
+    kept_frames = [float(row["frame"]) for row in kept]
+    if len(off) > allowed:
+        reason = "too_many_off_model_rows"
+    elif len(kept) < OFF_MODEL_MIN_KEPT:
+        reason = "too_few_kept_rows"
+    elif span <= 0 or not (
+        any(f <= start + span / 3 for f in kept_frames)
+        and any(f >= end - span / 3 for f in kept_frames)
+    ):
+        reason = "kept_rows_do_not_span_the_flight"
+    else:
+        reason = None
+    return {**receipt, "applied": reason is None, **({"reason": reason} if reason else {})}
+
+
 def projection_scope_diagnostics(projections: list[dict], start: float, end: float) -> dict:
     """Separate flight and context residuals without changing legacy gate evidence.
 
@@ -740,10 +905,6 @@ def measure(
 
     total = n if flight_total is None else int(flight_total)
     boundaries = np.asarray(scene.contact_frames, float)
-    windows = directional_windows(measurement["native_projection"], events, boundaries)
-    per_flight_windows: dict[int, list[dict]] = {}
-    for row in windows:
-        per_flight_windows.setdefault(row["flight_index"], []).append(row)
     in_sample_check = "check_in_sample" in measurement["rms_px"]
     residuals: dict[str, dict[int, list[float]]] = {
         "training": {},
@@ -751,12 +912,44 @@ def measure(
         "check_in_sample": {},
     }
     projection_rows: dict[int, list[dict]] = {}
-    for row in measurement["native_projection"]:
-        index = _flight_of(float(row["frame"]), boundaries)
+
+    def owner(frame: float) -> int:
+        index = _flight_of(frame, boundaries)
         if index is None:
-            index = n - 1 if float(row["frame"]) >= boundaries[-1] else 0
+            index = n - 1 if frame >= boundaries[-1] else 0
+        return index
+
+    for row in measurement["native_projection"]:
+        index = owner(float(row["frame"]))
         residuals[row["split"]].setdefault(index, []).append(float(row["error_px"]))
         projection_rows.setdefault(index, []).append(row)
+    off_model: dict[int, dict] = {}
+    if off_model_trim_enabled():
+        for i, fit in enumerate(fitted):
+            trim = off_model_trim(
+                [row for row in projection_rows.get(i, []) if row["split"] == "training"],
+                float(fit["start_frame"]),
+                float(fit["end_frame"]),
+            )
+            if trim is not None:
+                off_model[i] = trim
+    trimmed_frames = {
+        (i, frame) for i, trim in off_model.items() if trim["applied"] for frame in trim["frames"]
+    }
+    window_rows = measurement["native_projection"]
+    if trimmed_frames:
+        window_rows = [
+            row
+            for row in window_rows
+            if not (
+                row["split"] == "training"
+                and (owner(float(row["frame"])), float(row["frame"])) in trimmed_frames
+            )
+        ]
+    windows = directional_windows(window_rows, events, boundaries)
+    per_flight_windows: dict[int, list[dict]] = {}
+    for row in windows:
+        per_flight_windows.setdefault(row["flight_index"], []).append(row)
 
     unscorable_checks = {}
     for row in measurement.get("unscorable_native_projection", []):
@@ -958,6 +1151,7 @@ def measure(
                 if in_sample_check
                 else int(len(heldout.observation_frames[i])),
                 "reprojection_rms_px": _rms(residuals["training"].get(i, [])),
+                **({"off_model_trim": off_model[i]} if i in off_model else {}),
                 **(
                     {
                         "post_contact_widened_rms_px": _weighted_post_contact_rms(
@@ -1045,6 +1239,29 @@ def measure(
                 ),
                 "supplied_bounce_count": int(len(bounces[i])),
                 "modeled_bounce_count": int(len(observed)),
+                **(
+                    {
+                        "modeled_bounce_frames": [float(b["frame"]) for b in observed],
+                        "pre_contact_tail_rms_px": _rms(
+                            [
+                                float(r["error_px"])
+                                for r in projection_rows.get(i, [])
+                                if float(fit["end_frame"]) - CONTACT_GROUND_MERGE_TAIL_FRAMES
+                                <= float(r["frame"])
+                                <= float(fit["end_frame"])
+                            ]
+                        ),
+                        "pre_contact_tail_rows": sum(
+                            1
+                            for r in projection_rows.get(i, [])
+                            if float(fit["end_frame"]) - CONTACT_GROUND_MERGE_TAIL_FRAMES
+                            <= float(r["frame"])
+                            <= float(fit["end_frame"])
+                        ),
+                    }
+                    if contact_ground_merge_enabled()
+                    else {}
+                ),
                 **(
                     {
                         "terminal_impact_census": terminal_impact_census,
@@ -1167,6 +1384,46 @@ def measure(
                 "velocity_slack": None,
             }
         )
+        if (
+            i == n - 1
+            and rows[-1]["terminal"]
+            and _terminal_latent.applies(scene.supported_ending)
+            and scene.terminal_net_tail is None
+            and getattr(scene, "observed_horizon_tail", None) is None
+        ):
+            # terminal_latent_grounds: the point's final flight ends at its ball-track
+            # terminal; modelled grounds after its last supplied bounce (at most the second
+            # bounce) are latent, never source events or ground witnesses.
+            latent = _terminal_latent.latent_frames(
+                np.asarray(bounces[i], float).tolist(), [float(b["frame"]) for b in observed]
+            )
+            if latent:
+                rows[-1].update(
+                    {
+                        "latent_terminal_ground_count": len(latent),
+                        "latent_terminal_ground_frames": latent,
+                        "latent_ground_origin": _terminal_latent.ORIGIN,
+                        _terminal_latent.RECEIPT_FIELD: _terminal_latent.VERSION,
+                    }
+                )
+        if not rows[-1]["terminal"] and _interior_latent.enabled():
+            # TENNIS_S6_INTERIOR_LATENT_GROUND: a contact-to-contact flight with no supplied
+            # bounce whose fit models one ground across the net (s6_interior_latent_ground).
+            latent = _interior_latent.latent_frames(
+                np.asarray(bounces[i], float).tolist(),
+                observed,
+                fit["start_frame"],
+                fit["end_frame"],
+                float(np.asarray(fit["positions"], float)[0, 1]),
+            )
+            if latent:
+                rows[-1].update(
+                    {
+                        _interior_latent.COUNT_FIELD: len(latent),
+                        _interior_latent.FRAMES_FIELD: latent,
+                        _interior_latent.RECEIPT_FIELD: _interior_latent.VERSION,
+                    }
+                )
         endpoints.append(
             {
                 "start_frame": fit["start_frame"],
@@ -1431,8 +1688,12 @@ def score(
                 }
             )
         checks["bounce_rays_agree"] = all(entry["agrees"] for entry in witness)
+        contact_ground = contact_adjacent_ground_count(row, thresholds.bounce_uncertainty_frames)
         checks["bounce_count_timing"] = bool(
-            row["modeled_bounce_count"] - row.get("latent_terminal_ground_count", 0)
+            row["modeled_bounce_count"]
+            - row.get("latent_terminal_ground_count", 0)
+            - row.get(_interior_latent.COUNT_FIELD, 0)
+            - contact_ground
             == row["supplied_bounce_count"]
             and all(
                 entry["frame_delta"] is not None
@@ -1445,6 +1706,17 @@ def score(
             )
         )
         gate_rms = row.get("post_contact_widened_rms_px", row["reprojection_rms_px"])
+        scoped_rms = _in_flight_gate_rms(row)
+        if scoped_rms is not None:
+            row["flight_rms_gate_scope"] = {
+                "scope": FLIGHT_RMS_SCOPE_IN_FLIGHT,
+                "legacy_gate_rms_px": gate_rms,
+                "gate_rms_px": scoped_rms,
+            }
+            gate_rms = scoped_rms
+        trim = row.get("off_model_trim") or {}
+        if trim.get("applied") and gate_rms is not None and trim["trimmed_rms_px"] is not None:
+            gate_rms = min(gate_rms, float(trim["trimmed_rms_px"]))
         checks["flight_reprojection_supported"] = bool(
             gate_rms is not None and gate_rms <= thresholds.flight_reprojection_rms_limit_px
         )
@@ -1660,13 +1932,45 @@ def score(
                 "accepted": not failures,
                 "checks": checks,
                 "failures": failures,
+                **({"contact_adjacent_ground_count": contact_ground} if contact_ground else {}),
+                **(
+                    {"pre_contact_tail_rms_px": row["pre_contact_tail_rms_px"]}
+                    if "pre_contact_tail_rms_px" in row
+                    else {}
+                ),
                 **(
                     {"terminal_impact_census": row["terminal_impact_census"]}
                     if row.get("terminal_impact_census") is not None
                     else {}
                 ),
+                **(
+                    {
+                        _terminal_latent.RECEIPT_FIELD: {
+                            "version": row[_terminal_latent.RECEIPT_FIELD],
+                            "latent_frames": row["latent_terminal_ground_frames"],
+                        }
+                    }
+                    if row.get(_terminal_latent.RECEIPT_FIELD)
+                    else {}
+                ),
+                **(
+                    {
+                        _interior_latent.RECEIPT_FIELD: {
+                            "version": row[_interior_latent.RECEIPT_FIELD],
+                            "latent_frames": row[_interior_latent.FRAMES_FIELD],
+                        }
+                    }
+                    if row.get(_interior_latent.RECEIPT_FIELD)
+                    else {}
+                ),
                 "bounce_witness": witness,
                 "reprojection_rms_px": row["reprojection_rms_px"],
+                **(
+                    {"flight_rms_gate_scope": row["flight_rms_gate_scope"]}
+                    if "flight_rms_gate_scope" in row
+                    else {}
+                ),
+                **({"off_model_trim": row["off_model_trim"]} if "off_model_trim" in row else {}),
                 **(
                     {"post_contact_widened_rms_px": row["post_contact_widened_rms_px"]}
                     if "post_contact_widened_rms_px" in row

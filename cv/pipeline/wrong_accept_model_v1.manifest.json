@@ -1,0 +1,12 @@
+{
+ "schema": "wrong_accept_model_reference_v1",
+ "path": "processed/post-process-20261021/wrong_accept_v2/RUNTIME_MODEL.json",
+ "sha256": "f13227e3c0729af6bbe6028ce2ae4d85b952c45a54f3553278a94b861d9ad281",
+ "model_schema": "wrong_accept_geometry_logistic_v1",
+ "pool_sha256": "c5eb304ac1492b754cf9c1d0c9ca21f7d51c3ed2058719851645a30e5787a9a4",
+ "protocol_sha256": "99be895423ab5dfd4740b2cbfcded7660380f38a7c6a299a86dcabaa62b4ebbe",
+ "annotation_only": true,
+ "demotion_validated": false,
+ "threshold": 0.9909811852334354,
+ "limitation": "Opened broadcast-disjoint audit-mixture test: 1 wrong / 3 flags, 2 unclear; precision and minimum-flag bars failed. Scores are not production wrong probabilities. No demotion or geometry change is authorized."
+}

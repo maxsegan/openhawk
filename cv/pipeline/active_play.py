@@ -78,6 +78,7 @@ class ActivePlayResult:
     phase_reason: str = ""
     phase_profile: str = "baseline"
     native_cut_continuity: bool = False
+    shot_cut_floor: float | None = None
     boundary_continuity: list[dict] = field(default_factory=list)
     court_anchor_camera: dict | None = None
     no_rally_event_scope: str | None = None
@@ -107,6 +108,8 @@ class ActivePlayResult:
         if self.native_cut_continuity:
             entry["native_cut_continuity"] = True
             entry["boundary_continuity"] = self.boundary_continuity
+        if self.shot_cut_floor is not None:
+            entry["shot_cut_floor"] = self.shot_cut_floor
         if self.court_anchor_camera is not None:
             entry["court_anchor_camera"] = self.court_anchor_camera
         if self.no_rally_event_scope is not None:
@@ -338,6 +341,7 @@ def resolve_active_play(
     phase_profile: Literal["baseline", "net_guarded_v1"] = "baseline",
     native_cut_continuity: bool = False,
     court_anchor: Path | None | Literal[False] = False,
+    minimum_cut_difference: float = 0.0,
 ) -> ActivePlayResult:
     """Compose shot gating and phase detection into one trim decision.
 
@@ -353,6 +357,12 @@ def resolve_active_play(
     `court_anchor` selects `court_anchor_camera.reanchor`: the court fit's anchor
     picture (None when the fit abstained) decides the play camera where the shot gate's
     longest-shot reference disagrees with it. False, the default, leaves it off.
+
+    `minimum_cut_difference` (``TENNIS_SHOT_CUT_FLOOR``, default 0 = off) is an absolute floor
+    on the sampled thumbnail difference a shot cut must exceed, on top of the clip's own
+    z-score rule. Low-motion wide shots on striped grass or clay otherwise cut on differences
+    near 1-3 (a real broadcast cut is about 50), and four such "shots" of one play camera hold
+    the point as ``phase:multiple_camera_shots``.
     """
     clip = frame_paths[0].parent.name if frame_paths else "unknown"
     result = ActivePlayResult(
@@ -369,11 +379,14 @@ def resolve_active_play(
 
     # Forwarded only when selected, so an unchanged default call reaches segment_shots
     # with its existing arguments.
+    floor = {"minimum_cut_difference": minimum_cut_difference} if minimum_cut_difference else {}
     segmentation = (
-        segment_shots(frame_paths, fps=fps, stride=shot_stride, native_cut_continuity=True)
+        segment_shots(frame_paths, fps=fps, stride=shot_stride, native_cut_continuity=True, **floor)
         if native_cut_continuity
-        else segment_shots(frame_paths, fps=fps, stride=shot_stride)
+        else segment_shots(frame_paths, fps=fps, stride=shot_stride, **floor)
     )
+    if minimum_cut_difference:
+        result.shot_cut_floor = float(minimum_cut_difference)
     if court_anchor is not False:
         from cv.pipeline.court_anchor_camera import reanchor
         from cv.pipeline.shot_segments import DEFAULT_MINIMUM_SHOT_SECONDS

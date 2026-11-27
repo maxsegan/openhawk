@@ -54,10 +54,16 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from cv.pipeline import s6_emitted_states, score_grammar
 from cv.pipeline.camera_cal import net_height_at_x
 
 CHECKS_VERSION = "post_fit_checks_v1"
 SWITCH = "TENNIS_POST_FIT_CHECKS"
+# ``on`` (default since 2026-10-28): the scoreboard check's server is the point's server
+# (``score_grammar.row_point_server``), and a tiebreak's serve ends are grouped per point server
+# and end block; ``off`` restores the ledger's game ``server`` (wrong on about half of all
+# tiebreak points). Kept out of the frozen ``CHECKS.json`` definition: a consumer fix, not a check.
+TIEBREAK_SERVER_SWITCH = "TENNIS_POST_FIT_TIEBREAK_SERVER"
 CHECKS = ("grammar", "net_clearance", "scoreboard", "hitter_reach", "unused_residual", "physics")
 
 NET_Y_M = 11.885
@@ -107,6 +113,13 @@ def enabled(environ: Mapping[str, str] | None = None) -> bool:
     return value == "on"
 
 
+def tiebreak_server_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    value = (os.environ if environ is None else environ).get(TIEBREAK_SERVER_SWITCH, "on")
+    if value not in ("on", "off"):
+        raise ValueError(f"{TIEBREAK_SERVER_SWITCH} must be on or off, not {value!r}")
+    return value == "on"
+
+
 def to_checks_json(active: tuple[str, ...] | None = None) -> dict:
     """The frozen definition as data (``CHECKS.json``)."""
     return {
@@ -123,15 +136,8 @@ def to_checks_json(active: tuple[str, ...] | None = None) -> dict:
 
 
 def _dense_by_key(result: dict) -> dict[tuple, dict]:
-    """``product_runner.dense_flights``: dense states keyed by (component, flight index)."""
-    found = {}
-    for component in result.get("component_results") or []:
-        measurement = (component.get("result") or {}).get("measurement") or {}
-        for index, flight in enumerate(measurement.get("dense_flights") or []):
-            found[(component["component_index"], index)] = flight
-    for index, flight in enumerate((result.get("measurement") or {}).get("dense_flights") or []):
-        found[(None, index)] = flight
-    return found
+    """``product_runner.dense_flights``: dense states keyed by (component, flight, split)."""
+    return s6_emitted_states.dense_states(result)
 
 
 def _used_frames(result: dict) -> set[int]:
@@ -200,9 +206,7 @@ def point_inputs(
     for f in sorted(
         (result.get("verdict") or {}).get("flights") or [], key=lambda f: float(f["start_frame"])
     ):
-        d = dense.get((f.get("component_index"), f.get("flight_index")))
-        if d is not None and abs(float(d["start_frame"]) - float(f["start_frame"])) > 1:
-            d = None
+        d = s6_emitted_states.emitted_state(f, dense)
         contacts = []
         for c in f.get("contacts") or []:
             xyz = c.get("contact_xyz_m")
@@ -287,7 +291,10 @@ def _state(ledger: Mapping) -> dict | None:
         confidence = float(ledger.get("score_confidence") or 0.0)
     except ValueError:
         confidence = 0.0
-    return {**{k: str(ledger[k]) for k in SCORE_FIELDS}, "confidence": confidence}
+    state = {**{k: str(ledger[k]) for k in SCORE_FIELDS}, "confidence": confidence}
+    point_server = score_grammar.row_point_server(dict(ledger))
+    state["point_server"] = str(point_server) if point_server is not None else ""
+    return state
 
 
 def point_winner(before: Mapping, after: Mapping) -> int | None:
@@ -328,8 +335,27 @@ def _deuce_half(state: Mapping) -> bool | None:
     return sum(a) % 2 == 0
 
 
-def game_key(state: Mapping) -> tuple:
-    return tuple(state[k] for k in ("set_number", "games_1", "games_2", "server"))
+def _tiebreak(state: Mapping) -> bool:
+    return (state["games_1"], state["games_2"]) == ("6", "6")
+
+
+def server_row(state: Mapping, tiebreak_server: bool = True) -> int | None:
+    """The board row serving the point: the point's server (rotating inside a tiebreak), or
+    with ``tiebreak_server=False`` the ledger's game ``server`` (the published reading)."""
+    if not tiebreak_server:
+        return int(state["server"])
+    value = state.get("point_server", "")
+    return int(value) if value in ("1", "2") else None
+
+
+def game_key(state: Mapping, tiebreak_server: bool = True) -> tuple:
+    """Group of points served by one player from one end: the game, and inside a tiebreak also
+    the point's server and the end block (ends change every six tiebreak points)."""
+    key = tuple(state[k] for k in ("set_number", "games_1", "games_2", "server"))
+    if not (tiebreak_server and _tiebreak(state)):
+        return key
+    played = sum(int(state[k]) for k in ("points_1", "points_2") if state[k].isdigit())
+    return (*key, state.get("point_server", ""), "tb_block", played // 6)
 
 
 def score_context(attempts: list[tuple[str, Mapping]]) -> dict[str, dict]:
@@ -351,6 +377,7 @@ def score_context(attempts: list[tuple[str, Mapping]]) -> dict[str, dict]:
     for index, members in by_point.items():
         states = [s for s in (_state(ledger) for _, ledger in members) if s is not None]
         point_state[index] = states[0] if states else None
+    tiebreak_server = tiebreak_server_enabled()
     out = {}
     for index, members in by_point.items():
         state = point_state[index]
@@ -363,11 +390,11 @@ def score_context(attempts: list[tuple[str, Mapping]]) -> dict[str, dict]:
                 "state": state,
                 "next_state": after,
                 "winner_row": winner,
-                "server_row": int(state["server"]) if state else None,
+                "server_row": server_row(state, tiebreak_server) if state else None,
                 "deuce_half": _deuce_half(state) if state else None,
                 "last_attempt_of_point": position == len(members) - 1,
                 "attempts_in_point": len(members),
-                "game": list(game_key(state)) if state else None,
+                "game": list(game_key(state, tiebreak_server)) if state else None,
             }
     return out
 
@@ -380,7 +407,7 @@ def serve_side(result: dict) -> str | None:
     ):
         if not f.get("accepted") or f.get("role") != "serve":
             continue
-        d = dense.get((f.get("component_index"), f.get("flight_index")))
+        d = s6_emitted_states.emitted_state(f, dense)
         if d is None or float(d["start_xyz"][2]) < SERVE_MIN_HEIGHT_M:
             continue
         return "near" if float(d["start_xyz"][1]) < NET_Y_M else "far"
@@ -648,6 +675,8 @@ def measure_scoreboard(point: dict, i: int) -> dict:
         return m | {"why": "not_last_attempt_of_point"}
     if score.get("winner_row") is None:
         return m | {"why": "winner_unknown"}
+    if score.get("server_row") is None:
+        return m | {"why": "server_unknown"}
     if score.get("server_side") is None:
         return m | {"why": "server_end_unknown"}
     ending, info = _ending(f, CONSTANTS)

@@ -670,6 +670,8 @@ def run_orchestrated_stage(job: Path, output: Path, timeout_seconds: float) -> d
                 status=result["status"],
                 reason=result.get("reason"),
                 seconds=time.monotonic() - started,
+                # TENNIS_S6_GPU_FIT_CPU_RETRY receipt (s6_attempt_execution), when it ran.
+                **{k: result[k] for k in ("gpu_fit_cpu_retry",) if k in result},
             )
         if result.get("key") != row["key"]:
             raise ValueError("shared S6 output does not bind its automatic attempt")

@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing
+import os
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -21,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from cv.pipeline import nvdec_video, provenance, source_coverage
+from cv.pipeline import cadence_gate_bypass, nvdec_video, provenance, source_coverage
 from cv.pipeline.cadence_normalize import (
     cadence_action,
     normalize_source_video,
@@ -30,7 +32,12 @@ from cv.pipeline.cadence_normalize import (
     restore_source_video,
 )
 from cv.pipeline.frame_cadence import SYSTEMATIC_DUPLICATE_RATE, classify_cadence
-from cv.pipeline.resolution import FrameSize, meets_native_tracking_minimum, resolution_status
+from cv.pipeline.resolution import (
+    FrameSize,
+    meets_native_tracking_minimum,
+    resolution_status,
+    source_geometry_refusal,
+)
 from cv.pipeline.source_timebase import audit_source_timebase
 
 
@@ -308,6 +315,46 @@ def source_cadence(
     full_scan: bool = True,
     inventory: Path | None = None,
 ) -> dict:
+    """See ``_source_cadence``. ``TENNIS_CADENCE_GATE_BYPASS=dev`` (development only) re-measures
+    a failed NVDEC full-source audit on the CPU container clock, processes a source refused for
+    widespread timebase defects point-gated, and never heals or restores (no decimation, no
+    re-stamping): those verdicts become point-gated native processing. Recorded in the verdict."""
+    bypass: dict = {}
+    result = _source_cadence(
+        video,
+        metadata,
+        restore=restore,
+        point_gate=point_gate,
+        full_scan=full_scan,
+        inventory=inventory,
+        bypass=bypass if cadence_gate_bypass.enabled() else None,
+    )
+    if not cadence_gate_bypass.enabled():
+        return result
+    if result.get("action") in {"heal_regular_duplicate_cadence", "restore_native_cadence"}:
+        bypass["native_instead_of"] = result["action"]
+        fields = {
+            key: value
+            for key, value in result.items()
+            if key not in {"schema", "decision", "action", "reason", "processing_fps"}
+        }
+        result = _point_gated(
+            [f"dev_bypass_native_instead_of_{result['action']}"], float(metadata["fps"]), **fields
+        )
+    result["cadence_gate_bypass"] = cadence_gate_bypass.record("broadcast_source", **bypass)
+    return result
+
+
+def _source_cadence(
+    video: Path,
+    metadata: dict,
+    *,
+    restore: bool = False,
+    point_gate: bool = True,
+    full_scan: bool = True,
+    inventory: Path | None = None,
+    bypass: dict | None = None,
+) -> dict:
     """Audit source PTS and repeated pictures before any point-local extraction.
 
     With ``restore`` a systematic isolated-pair conversion (e.g. 25 fps doubled to 50, or
@@ -382,6 +429,27 @@ def source_cadence(
         if full_scan
         else {"nominal_timeline_valid": True, "scope": "not_scanned_samples_only"}
     )
+    if (
+        bypass is not None
+        and full_scan
+        and full_timebase.get("nominal_timeline_valid") is not True
+        and str((full_timebase.get("command") or [""])[0]).startswith("nvdec")
+    ):
+        # Development bypass: NVDEC's decoded-frame PTS can disagree with the container clock
+        # (VP9 hidden/show-existing frames); re-measure the same stream on the CPU decoder.
+        bypass["nvdec_full_timebase"] = {
+            key: full_timebase.get(key)
+            for key in (
+                "command",
+                "frames",
+                "invalid_frames",
+                "local_defect_frames",
+                "nominal_timeline_valid",
+            )
+        }
+        full_timebase = audit_source_timebase(video, fps, inventory, decoder="cpu")
+        bypass["reaudit"] = "cpu_ffprobe_frame_pts"
+        bypass["reaudit_valid"] = full_timebase.get("nominal_timeline_valid") is True
     timebase_valid = full_timebase.get("nominal_timeline_valid") is True
     gated_reasons: list[str] = []
     if not timebase_valid:
@@ -403,6 +471,10 @@ def source_cadence(
                 )
             )
         )
+        if refused == "widespread_timebase_defects" and bypass is not None:
+            bypass["point_gated_instead_of"] = refused
+            gated_reasons.append(f"dev_bypass_{refused}")
+            refused = None
         if refused:
             return {
                 "schema": "source_cadence_audit_v1",
@@ -444,9 +516,10 @@ def source_cadence(
         kept_frames=kept,
         active_spans=[[1.0, float(offset)]],
     ).as_dict()
-    # ``classify_cadence`` calls a sample set with any hold longer than five frames usable (a
-    # still picture is not a conversion), so one still in a doubled broadcast hides its
-    # systematic repeats.  The restore fit does not need that guard: stills abstain per sample.
+    # ``classify_cadence`` measures systematic repeats outside holds longer than five frames
+    # (a still picture is not a conversion); under ``TENNIS_FRAME_CADENCE_LONG_HOLD=legacy`` one
+    # still hides a doubled broadcast's repeats.  The restore fit does not need that guard:
+    # stills abstain per sample.
     if restore and (
         combined["decision"] == "timing_hold"
         or combined["active_duplicate_rate"] >= SYSTEMATIC_DUPLICATE_RATE
@@ -815,6 +888,41 @@ def extract_native_scoreboard_crops(
     return len(list(out_dir.glob("s_*.jpg"))), [left, top, crop_width, crop_height]
 
 
+def source_audit_overlap() -> bool:
+    """``TENNIS_SOURCE_AUDIT_OVERLAP=on``: decode the overlay pass beside the timebase audit
+    (throughput only; off by default). On a card whose SMs other stages keep busy each NVDEC
+    pass waits for GPU time slices (~400 instead of ~1,600 fps), and two passes at once each
+    keep nearly that rate, so the source stage loses about one whole-video decode of wall."""
+    return os.environ.get("TENNIS_SOURCE_AUDIT_OVERLAP", "off").strip().lower() == "on"
+
+
+def _overlay_worker(command: list[str]) -> None:
+    nvdec_video.run(command, check=True)
+
+
+def _start_overlay(command: list[str], frames: Path):
+    frames.mkdir(parents=True, exist_ok=True)
+    # spawn, not fork: the parent then initialises CUDA for the audit decode on its own.
+    process = multiprocessing.get_context("spawn").Process(
+        target=_overlay_worker, args=(command,), name="overlay_crops", daemon=True
+    )
+    process.start()
+    return process
+
+
+def _stop_overlay(process) -> None:
+    if process is not None and process.is_alive():
+        process.terminate()
+    if process is not None:
+        process.join()
+
+
+def _join_overlay(process, command: list[str]) -> None:
+    process.join()
+    if process.exitcode:
+        raise subprocess.CalledProcessError(process.exitcode, command)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
@@ -842,23 +950,48 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     metadata = probe(args.video)
     if not metadata["resolution_valid"]:
+        refusal = source_geometry_refusal(FrameSize(metadata["width"], metadata["height"]))
         raise ValueError(
             f"source is {metadata['width']}x{metadata['height']}; canonical minimum is 1920x1080"
+            + (f" (source_geometry:{refusal})" if refusal else "")
         )
+    frames = args.out / "overlay_crops"
+    overlay_command = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(args.video),
+        "-vf",
+        f"fps={args.score_fps},scale=960:-2",
+        "-q:v",
+        "4",
+        str(frames / "s_%06d.jpg"),
+    ]
+    # The overlay pass reads only the original video, never the cadence verdict, so it may
+    # decode beside the full timebase audit (two decodes at once instead of one after the
+    # other; same command, same bytes). A rejected source stops it before raising.
+    overlay = _start_overlay(overlay_command, frames) if source_audit_overlap() else None
     inventory = args.out / SOURCE_PTS_INVENTORY
     inventory.unlink(missing_ok=True)
-    metadata["cadence"] = source_cadence(
-        args.video,
-        metadata,
-        restore=args.cadence_restore,
-        point_gate=not args.refuse_source_defects,
-        inventory=inventory,
-    )
+    try:
+        metadata["cadence"] = source_cadence(
+            args.video,
+            metadata,
+            restore=args.cadence_restore,
+            point_gate=not args.refuse_source_defects,
+            inventory=inventory,
+        )
+    except BaseException:
+        _stop_overlay(overlay)
+        raise
     if inventory.is_file():
         write_pts_inventory_receipt(args.video, metadata["cadence"], inventory)
     integrity = args.out / "source_integrity.json"
     integrity.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
     if metadata["cadence"]["decision"] == "rejected":
+        _stop_overlay(overlay)
         raise ValueError(f"source cadence rejected: {metadata['cadence']['reason']}")
     if metadata["cadence"]["action"] == "heal_regular_duplicate_cadence":
         normalized = args.out / "cadence_normalized_source.mp4"
@@ -876,24 +1009,11 @@ def main() -> None:
         )
         metadata["cadence"]["normalized_video"] = restored.name
         integrity.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-    frames = args.out / "overlay_crops"
-    frames.mkdir(parents=True, exist_ok=True)
-    nvdec_video.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            str(args.video),
-            "-vf",
-            f"fps={args.score_fps},scale=960:-2",
-            "-q:v",
-            "4",
-            str(frames / "s_%06d.jpg"),
-        ],
-        check=True,
-    )
+    if overlay is None:
+        frames.mkdir(parents=True, exist_ok=True)
+        nvdec_video.run(overlay_command, check=True)
+    else:
+        _join_overlay(overlay, overlay_command)
     crop_paths = sorted(frames.glob("s_*.jpg"))
     if not crop_paths:
         raise ValueError(f"no scoreboard observation frames written to {frames}")

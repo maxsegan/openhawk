@@ -9,6 +9,9 @@ hypothesis's own input-only score, so contradictory fit evidence can always win.
 from __future__ import annotations
 
 import math
+import hashlib
+import json
+from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
 from cv.pipeline import point_context
@@ -17,6 +20,63 @@ from cv.pipeline import point_context
 SCHEMA = "connected_ending_witness_v1"
 MAXIMUM_LOG_PENALTY = 1.25
 LIKELIHOOD_FLOOR = 1e-6
+SOURCE_SCHEMA = "connected_full_source_ending_context_v1"
+
+
+def _digest(document: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def bind_full_source(context: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> dict:
+    """Bind a source-only prior to the original whole-attempt contact inventory.
+
+    A component or a topology branch must never reinterpret its own first
+    contact as the server. The original stream supplies the hitter identity;
+    a missing declared serve or uncertain contact makes this witness abstain.
+    """
+    from cv.pipeline import s6_first_contact_role as role
+
+    point_context.validate_prior(context)
+    original = deepcopy(list(events))
+    contacts = sorted(
+        [row for row in original if row.get("event_type") == "contact"],
+        key=lambda row: float(row["frame"]),
+    )
+    reason = None
+    if not contacts or not role.typed_serve(contacts[0]):
+        reason = "original_first_contact_not_declared_serve"
+    elif not all(role.supported(row) is True for row in contacts):
+        reason = "unresolved_original_contact_membership"
+    witness = build(context, original)
+    if reason is not None:
+        witness.update(available=False, abstention_reason=reason)
+    return {
+        "schema": SOURCE_SCHEMA,
+        "automatic": True,
+        "prior": deepcopy(dict(context)),
+        "prior_sha256": _digest(context),
+        "original_events": original,
+        "original_events_sha256": _digest(original),
+        "witness": witness,
+        "hard_gate": False,
+    }
+
+
+def validate_full_source(document: Mapping[str, Any]) -> dict:
+    """Recompute, rather than trust, a precomputed original-source witness."""
+    if document.get("schema") != SOURCE_SCHEMA or document.get("automatic") is not True:
+        raise ValueError("automatic full-source ending context required")
+    prior, events = document["prior"], document["original_events"]
+    if _digest(prior) != document.get("prior_sha256") or _digest(events) != document.get(
+        "original_events_sha256"
+    ):
+        raise ValueError("full-source ending context digest changed")
+    expected = bind_full_source(prior, events)
+    if document.get("witness") != expected["witness"]:
+        raise ValueError("full-source ending witness differs from original evidence")
+    return expected["witness"]
 
 
 def hypothesis_kind(events: Sequence[Mapping[str, Any]], termination_kind: str) -> str | None:
@@ -57,7 +117,38 @@ def build(
             "maximum_log_penalty": MAXIMUM_LOG_PENALTY,
         }
     try:
-        witness = point_context.ending_witness(context, events)
+        witness = (
+            validate_full_source(context)
+            if context.get("schema") == SOURCE_SCHEMA
+            else point_context.ending_witness(context, events)
+        )
+        if context.get("schema") == SOURCE_SCHEMA:
+            original = context["original_events"]
+            cutoff = min(
+                (
+                    float(row["frame"])
+                    for row in original
+                    if row.get("event_type") in {"ending", "point_end"}
+                ),
+                default=math.inf,
+            )
+            original_last = max(
+                (
+                    float(row["frame"])
+                    for row in original
+                    if row.get("event_type") == "contact" and float(row["frame"]) <= cutoff
+                ),
+                default=None,
+            )
+            branch_last = max(
+                (float(row["frame"]) for row in events if row.get("event_type") == "contact"),
+                default=None,
+            )
+            if branch_last != original_last:
+                witness = witness | {
+                    "available": False,
+                    "abstention_reason": "hypothesis_changes_original_final_contact",
+                }
     except (KeyError, TypeError, ValueError) as error:
         return {
             "schema": SCHEMA,

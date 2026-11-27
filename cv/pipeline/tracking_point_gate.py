@@ -6,9 +6,12 @@ import argparse
 import csv
 import json
 import math
+import multiprocessing
+import os
 import re
 import sys
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -443,6 +446,26 @@ def assign_decisions(
     return output
 
 
+def _point_task(task: tuple) -> dict:
+    positional, keywords = task
+    return point_features(*positional, **keywords)
+
+
+def _point_rows(tasks: list[tuple], jobs: int):
+    """Point features in point order; with ``jobs > 1`` points run in forked worker processes
+    (throughput only, ``TENNIS_POINT_GATE_JOBS``: every point is computed exactly as serially).
+    The match CSVs are indexed once here first, so the workers inherit ``read_rows_by_clip``'s
+    cache instead of each parsing every CSV again."""
+    if jobs <= 1 or len(tasks) < 2:
+        yield from map(_point_task, tasks)
+        return
+    yield _point_task(tasks[0])
+    with ProcessPoolExecutor(
+        max_workers=jobs, mp_context=multiprocessing.get_context("fork")
+    ) as pool:
+        yield from pool.map(_point_task, tasks[1:])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -450,6 +473,12 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--active-play", type=Path)
     parser.add_argument("--risk-profile")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=int(os.environ.get("TENNIS_POINT_GATE_JOBS", "1")),
+        help="points computed in parallel worker processes (same output; default 1)",
+    )
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     protocol = json.loads(args.protocol.read_text())
@@ -463,7 +492,7 @@ def main() -> None:
         DEFAULT_ARC_FAILURE_THRESHOLDS,
     )
     active_play = json.loads(args.active_play.read_text()) if args.active_play else {}
-    rows = []
+    tasks = []
     for match in manifest["matches"]:
         match_out = args.out / match["id"]
         point_ids = match.get(
@@ -474,17 +503,17 @@ def main() -> None:
             clip = f"pt{point:04d}"
             phase = active_play.get(f"{match['id']}/{clip}", {})
             spans = phase.get("event_spans", phase.get("active_spans"))
-            rows.append(
-                point_features(
-                    match["id"],
-                    match_out,
-                    clip,
-                    float(match["source_fps"]),
-                    spans=spans,
-                    failure_thresholds=failure_thresholds,
-                    arc_failure_thresholds=arc_failure_thresholds,
+            tasks.append(
+                (
+                    (match["id"], match_out, clip, float(match["source_fps"])),
+                    {
+                        "spans": spans,
+                        "failure_thresholds": failure_thresholds,
+                        "arc_failure_thresholds": arc_failure_thresholds,
+                    },
                 )
             )
+    rows = list(_point_rows(tasks, args.jobs))
     risk_profile, weights = risk_weights(gates, args.risk_profile)
     scored = assign_decisions(
         rows,

@@ -119,6 +119,26 @@ def test_a_match_without_attempts_on_one_long_shot_is_flagged_whole(tmp_path):
     assert (flag["t0"], flag["t1"]) == (0.0, 2000.0)
 
 
+def test_a_continuous_feed_with_a_short_audio_tail_is_not_an_audio_loss(tmp_path):
+    # Bencic-Linette shape: no attempts, one long shot, audio stops 7% before the end.
+    up = _match(
+        tmp_path, attempts=[], changes=[], play=[(0.0, 2000.0, "graphic")], peaks_until=1860
+    )
+    [flag] = mp.build(up)["flags"]
+    assert flag["whole_match"] and flag["likely_cause"] == "continuous_feed_view_gating"
+    assert (flag["t0"], flag["t1"]) == (0.0, 2000.0) and flag["coverage"]
+    # The audio tail does not raise confidence either: only the long shot supports this flag.
+    assert flag["confidence"] == "medium"
+
+
+def test_a_mostly_muted_match_without_attempts_stays_a_source_read_short(tmp_path):
+    # Cirstea-Mertens shape: audio stops after a quarter of the match.
+    up = _match(tmp_path, attempts=[], changes=[], peaks_until=500)
+    [flag] = mp.build(up)["flags"]
+    assert flag["whole_match"] and flag["likely_cause"] == "source_read_short:serve_audio"
+    assert (flag["t0"], flag["t1"]) == (0.0, 2000.0)
+
+
 def test_write_puts_the_record_beside_the_outcomes(tmp_path):
     _match(tmp_path, attempts=_regular(100, 1900), changes=[])
     document = mp.write(tmp_path, "m")

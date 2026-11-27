@@ -348,10 +348,21 @@ def _toss_prediction(
     )
 
 
+#: ``TENNIS_S6_FD_JACOBIAN=forward`` (cpu-per-match r2, default ``central``; OUTPUT-CHANGING,
+#: needs a Hawk-Eye check before use): one-sided steps from the already evaluated base, one new
+#: simulation per coordinate instead of two. The step is the same absolute ``DERIVATIVE_STEP``;
+#: a coordinate at its upper bound steps down.
+FD_JACOBIAN = "TENNIS_S6_FD_JACOBIAN"
+
+
 def _jacobian(
     fun: Callable[[np.ndarray], np.ndarray], x: np.ndarray, lo: np.ndarray, hi: np.ndarray
 ) -> np.ndarray:
     """Absolute-step finite differences: central inside, one-sided when clipped by a bound."""
+    import os
+
+    if os.environ.get(FD_JACOBIAN, "central") == "forward":
+        return _forward_jacobian(fun, x, lo, hi)
     columns = []
     for i in range(x.size):
         if lo[i] == hi[i]:
@@ -361,6 +372,21 @@ def _jacobian(
         xp[i] = min(x[i] + DERIVATIVE_STEP, hi[i])
         xm[i] = max(x[i] - DERIVATIVE_STEP, lo[i])
         columns.append((fun(xp) - fun(xm)) / (xp[i] - xm[i]))
+    return np.stack(columns, axis=1)
+
+
+def _forward_jacobian(fun, x, lo, hi) -> np.ndarray:
+    base = fun(x)
+    columns = []
+    for i in range(x.size):
+        if lo[i] == hi[i]:
+            columns.append(np.zeros_like(base))
+            continue
+        step = x.copy()
+        step[i] = min(x[i] + DERIVATIVE_STEP, hi[i])
+        if step[i] == x[i]:
+            step[i] = max(x[i] - DERIVATIVE_STEP, lo[i])
+        columns.append((fun(step) - base) / (step[i] - x[i]))
     return np.stack(columns, axis=1)
 
 

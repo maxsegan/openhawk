@@ -92,6 +92,10 @@ class Unsupported(ValueError):
     """The kernel does not model this refine configuration; keep the CPU solve."""
 
 
+#: ``on``: the spin package (TENNIS_S6_RIFLE_SPIN / TENNIS_S6_SPIN_TIE / lateral_kick) runs on
+#: the GPU; otherwise those modes keep falling back to the CPU fit (spin-integration lane).
+SPIN_PACKAGE_ENV = "TENNIS_S6_GPU_FIT_SPIN_PACKAGE"
+
 PROBLEM = np.dtype(
     [
         ("contact_frames", "f8", MAX_F + 1),
@@ -136,6 +140,10 @@ PROBLEM = np.dtype(
         ("swept_blur", "f8"),
         ("imaging_extra", "f8"),
         ("init_target_sigma", "f8"),
+        ("rifle_cap", "f8", MAX_F),
+        ("tie_plane", "f8", MAX_F * 3),
+        ("tie_slack", "f8"),
+        ("lat", "f8", 4),
         ("n", "i4"),
         ("P", "i4"),
         ("nobs", "i4"),
@@ -172,6 +180,9 @@ PROBLEM = np.dtype(
         ("has_net", "i4", MAX_F),
         ("swept", "i4"),
         ("pad6", "i4"),
+        ("tie_on", "i4", MAX_F),
+        ("lat_on", "i4"),
+        ("pad7", "i4"),
     ],
     align=True,
 )
@@ -231,13 +242,34 @@ def architectures() -> list[str]:
     return list(FLEET_ARCHITECTURES)
 
 
+#: ``TENNIS_S6_GPU_FIT_KERNEL_OPTS`` (comma list, default empty; fit-kernel-parallel): compile-time
+#: kernel variants. ``lean64``: the float64 RK4 loop tests magnitudes against exact squared
+#: thresholds and finiteness on the exponent bits (same answers; float64 launches ~11-14% faster).
+KERNEL_OPTS_ENV = "TENNIS_S6_GPU_FIT_KERNEL_OPTS"
+KERNEL_OPTS = {"lean64": "S6_LEAN64"}
+
+
+def kernel_opts() -> list[str]:
+    names = [o.strip() for o in os.environ.get(KERNEL_OPTS_ENV, "").split(",") if o.strip()]
+    unknown = [o for o in names if o not in KERNEL_OPTS]
+    if unknown:
+        raise ValueError(f"{KERNEL_OPTS_ENV}: unknown {unknown}; known {sorted(KERNEL_OPTS)}")
+    return sorted(set(names))
+
+
 def build_flags() -> list[str]:
     # Float32 search arithmetic uses fast division/square root and FMA; float64 stays IEEE.
     flags = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"]
     flags += [f"-gencode=arch=compute_{a[3:]},code={a}" for a in architectures()]
     newest = max(architectures(), key=lambda a: int(a[3:]))
     flags += [f"-gencode=arch=compute_{newest[3:]},code=compute_{newest[3:]}"]
-    flags += ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"]
+    flags += [f"-D{KERNEL_OPTS[o]}" for o in kernel_opts()]
+    if os.environ.get("TENNIS_S6_GPU_FIT_PRECISE", "off") == "on":
+        # Research (GPU/CPU fit parity lane, default off): IEEE division/square root, no
+        # flush-to-zero and no FMA contraction, so card generations round alike.
+        flags += ["-prec-div=true", "-prec-sqrt=true", "-ftz=false", "-fmad=false"]
+    else:
+        flags += ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"]
     return flags + ["-shared", "-Xcompiler", "-fPIC"]
 
 
@@ -318,6 +350,9 @@ class CpuProblem:
     lo: np.ndarray
     hi: np.ndarray
     options: dict
+    #: the spin package's per-flight registry when refine reached SLSQP (refine registers its
+    #: own flights' rifle caps and planes first); the GPU problem is packed under it
+    registry: tuple | None = None
 
 
 def _closure(function, name):
@@ -330,8 +365,11 @@ def probe(record: dict) -> CpuProblem:
 
     captured = {}
 
+    from cv.pipeline import s6_rifle_spin
+
     def fake_minimize(fun, x0, *args, **kwargs):
         captured.update(fun=fun, x0=np.array(x0, float), kwargs=kwargs)
+        captured["registry"] = s6_rifle_spin._REGISTRY.get()
         raise _Probe
 
     original = exposure.minimize
@@ -354,20 +392,37 @@ def probe(record: dict) -> CpuProblem:
         lo=bounds[:, 0],
         hi=bounds[:, 1],
         options=dict(captured["kwargs"].get("options") or {}),
+        registry=captured["registry"],
     )
 
 
 class _record_context:
     """Re-enter the switches recorded with the call: serve clearance, net-cord response mode and
-    tape band, declared-net physical eligibility (absent keys keep the current values)."""
+    tape band, declared-net physical eligibility, passive bounce mode and the spin package's
+    rifle / spin-tie switches and per-flight registry (absent keys keep the current values)."""
 
-    def __init__(self, record):
-        self.context = record.get("context") or {}
+    def __init__(self, record, registry=None):
+        self.context = dict(record.get("context") or {})
+        if registry is not None:
+            self.context["rifle_registry"] = registry
 
     def __enter__(self):
         from cv.experiments.connected_shooting import event_constraints, net_collision
+        from cv.experiments.connected_shooting import passive_bounce
         from cv.pipeline import net_cord_response as cord
+        from cv.pipeline import s6_rifle_spin as rifle
 
+        self.saved_env = {}
+        for variable, key in (
+            (rifle.VARIABLE, "rifle_spin_env"),
+            (rifle.TIE_VARIABLE, "spin_tie_env"),
+        ):
+            if key in self.context:
+                self.saved_env[variable] = os.environ.get(variable)
+                if self.context[key] is None:
+                    os.environ.pop(variable, None)
+                else:
+                    os.environ[variable] = self.context[key]
         self.guard = event_constraints.serve_clearance(
             self.context.get("serve_clearance_scale_m", event_constraints.SERVE_CLEARANCE_SCALE_M)
         )
@@ -377,6 +432,9 @@ class _record_context:
             (cord._MODE, "net_cord_mode"),
             (cord._H_TOL, "net_cord_h_tol_m"),
             (net_collision._PHYSICAL_ELIGIBILITY, "net_physical_eligibility"),
+            (passive_bounce._ACTIVE, "passive_bounce"),
+            (rifle._REGISTRY, "rifle_registry"),
+            (rifle._LAUNCH_DECODE, "rifle_launch_decode"),
         ):
             if key in self.context:
                 self.tokens.append((var, var.set(self.context[key])))
@@ -385,6 +443,11 @@ class _record_context:
     def __exit__(self, *exc):
         for var, token in reversed(self.tokens):
             var.reset(token)
+        for variable, value in self.saved_env.items():
+            if value is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = value
         return self.guard.__exit__(*exc)
 
 
@@ -406,7 +469,17 @@ def _check_scene(scene, context: dict) -> None:
     from cv.experiments.connected_shooting import ground_contact, passive_bounce
     from physics import bounce_reference, surface_model
 
-    _require(context.get("passive_bounce", passive_bounce.active()) == "off", "passive bounce")
+    from cv.pipeline import s6_rifle_spin
+
+    # The kernel decodes the rifle cap and racket plane (``decode_spin``) and the lateral kick
+    # (``bounce``); CPU parity signed off 2026-10-14 (spin_integration REPORT: unit 1e-13, in-run
+    # cost parity, 240 production-card attempts). SPIN_PACKAGE_ENV=off refuses them (rollback).
+    ported = os.environ.get(SPIN_PACKAGE_ENV, "on") != "off"
+    passive = context.get("passive_bounce", passive_bounce.active())
+    _require(passive == "off" or (ported and passive == "lateral_kick"), "passive bounce")
+    _require(
+        ported or context.get("rifle_spin", s6_rifle_spin.mode()) == "free", "rifle spin decode"
+    )
     _require(not context.get("ground_contact", ground_contact.active()), "ground settling mode")
     _require(scene.dynamics == "measured_240hz", "legacy dynamics")
     _require(scene.parameterization == "single_shooting", "shared contact states")
@@ -513,13 +586,46 @@ def _fill_constants(problem, surface: str) -> None:
         camera_cal.net_support_half_span(),
         camera_cal.COURT_W,
     ]
+    _fill_spin_package(problem)
+
+
+def _fill_spin_package(problem) -> None:
+    """The spin package's decode and bounce slots (after the contact frames are filled): each
+    flight's rifle cap and racket plane as ``s6_rifle_spin`` resolves them now (by launch frame),
+    and the lateral_kick constants of ``passive_bounce.LATERAL_KICK``."""
+    from cv.experiments.connected_shooting import passive_bounce
+    from cv.pipeline import s6_rifle_spin
+
+    flights = max(int(problem["n"]), 1)
+    problem["rifle_cap"][:] = np.inf
+    problem["tie_on"][:] = 0
+    problem["tie_slack"] = s6_rifle_spin.TIE_SLACK
+    if s6_rifle_spin.decode_cap() is not None:
+        for i in range(flights):
+            f0 = float(problem["contact_frames"][i])
+            problem["rifle_cap"][i] = s6_rifle_spin.flight_cap(f0)
+            plane = s6_rifle_spin.flight_plane(f0)
+            if plane is not None:
+                problem["tie_on"][i] = 1
+                problem["tie_plane"][3 * i : 3 * i + 3] = plane
+    params = passive_bounce.LATERAL_KICK
+    problem["lat_on"] = int(passive_bounce.active() == "lateral_kick")
+    problem["lat"][:4] = [
+        params.lateral_friction_ratio,
+        params.roll_cap,
+        params.roll_shrink,
+        params.tangential_restitution,
+    ]
 
 
 def pack(record: dict, cpu: CpuProblem | None = None) -> np.ndarray:
     """One ``Problem`` for a captured refine call (raises ``Unsupported``)."""
     names = ("scene", "initial", "bounces", "native", "axes", "duration", "maxiter")
     call = dict(zip(names, record["args"])) | dict(record["kwargs"])
-    return pack_call(call, record.get("context") or {}, lambda: cpu or probe(record))
+    cpu = cpu or probe(record)
+    # the spin package slots read the recorded switches and refine's registry at its solve
+    with _record_context(record, cpu.registry):
+        return pack_call(call, record.get("context") or {}, lambda: cpu)
 
 
 def pack_call(call: dict, context: dict, cpu_problem) -> np.ndarray:

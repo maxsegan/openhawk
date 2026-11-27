@@ -145,6 +145,12 @@ def should_fallback_to_components(reason, policy=None):
 
     if shared_settings(policy or {}).get("whole_point_seed_fallback", "off") != "on":
         return False
+    # Default-off contract recovery (TENNIS_S6_CONTRACT_RECOVERY): an input contract that
+    # fails in one span holds that span as a component instead of the whole attempt.
+    from cv.pipeline import s6_contract_recovery
+
+    if reason and s6_contract_recovery.component_class(str(reason)) is not None:
+        return True
     if not reason or is_fatal_attempt_failure(reason):
         return False
     text = str(reason)

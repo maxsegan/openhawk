@@ -5,6 +5,13 @@
       "status": "explicit_rollback_only",
       "artifact_sha256": "66b133757dde660909e3ccb0ba2cfb9bcab43dc2168c54b2cfb05ddcb57212a7",
       "removal": "after one clean canonical rebenchmark cycle"
+    },
+    "frame_cadence_long_hold_legacy": {
+      "status": "explicit_rollback_only",
+      "switch": "TENNIS_FRAME_CADENCE_LONG_HOLD=legacy",
+      "module": "cv/pipeline/frame_cadence.py",
+      "default": "short_groups (cadence-leak-20261103): systematic repeats judged outside holds longer than five frames, sustained in >=80% of one-second windows when such a hold exists",
+      "removal": "after next6 freeze review"
     }
   },
   "statuses": {
@@ -148,13 +155,49 @@
       "family": "source_integrity",
       "status": "canonical"
     },
+    "source_resolution.py": {
+      "family": "source_integrity",
+      "status": "optional"
+    },
     "terminal_completion.py": {
       "family": "physics",
       "status": "optional"
     },
+    "cadence_gate_bypass.py": {
+      "family": "source_integrity",
+      "status": "diagnostic"
+    },
     "cadence_normalize.py": {
       "family": "source_integrity",
       "status": "canonical"
+    },
+    "camera_fallback_hold.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "catastrophic_catcher.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "flight_support.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "terminal_post_read.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "terminal_evidence.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "s6_contract_recovery.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "bounce_consensus.py": {
+      "family": "reconstruction",
+      "status": "optional"
     },
     "camera.py": {
       "family": "camera",
@@ -227,6 +270,10 @@
     "court.py": {
       "family": "court",
       "status": "canonical"
+    },
+    "complete_point_strict.py": {
+      "family": "reconstruction",
+      "status": "diagnostic"
     },
     "court_far_baseline_refinement.py": {
       "family": "court",
@@ -376,6 +423,10 @@
       "family": "orchestration",
       "status": "optional"
     },
+    "event_spotter_union.py": {
+      "family": "events",
+      "status": "optional"
+    },
     "event_video_model.py": {
       "family": "events",
       "status": "optional"
@@ -396,9 +447,17 @@
       "family": "infrastructure",
       "status": "canonical"
     },
+    "numeric_profile.py": {
+      "family": "infrastructure",
+      "status": "canonical"
+    },
     "net_cord_response.py": {
       "family": "physics",
       "status": "optional"
+    },
+    "net_geometry.py": {
+      "family": "court",
+      "status": "canonical"
     },
     "paths.py": {
       "family": "infrastructure",
@@ -508,6 +567,10 @@
       "family": "pose",
       "status": "canonical"
     },
+    "pose_ground_contact.py": {
+      "family": "pose",
+      "status": "optional"
+    },
     "provenance.py": {
       "family": "infrastructure",
       "status": "canonical"
@@ -540,6 +603,10 @@
       "family": "point_ledger",
       "status": "canonical"
     },
+    "score_relocate.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
     "score_vlm.py": {
       "family": "point_ledger",
       "status": "canonical"
@@ -553,6 +620,10 @@
       "status": "frozen_baseline"
     },
     "segment_boundaries.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "serve_context.py": {
       "family": "point_ledger",
       "status": "optional"
     },
@@ -700,6 +771,14 @@
       "family": "reconstruction",
       "status": "optional"
     },
+    "s6_terminal_latent_grounds.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "s6_interior_latent_ground.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
     "s6_terminal_net_membership.py": {
       "family": "reconstruction",
       "status": "optional"
@@ -776,9 +855,21 @@
       "family": "reconstruction",
       "status": "optional"
     },
+    "s6_component_stitch.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "s6_terminal_waiver.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
     "s6_component_orchestration.py": {
       "family": "reconstruction",
       "status": "optional"
+    },
+    "s6_emitted_states.py": {
+      "family": "reconstruction",
+      "status": "canonical"
     },
     "s6_attempt_execution.py": {
       "family": "reconstruction",
@@ -836,7 +927,15 @@
       "family": "orchestration",
       "status": "canonical"
     },
+    "gpu_mps.py": {
+      "family": "orchestration",
+      "status": "optional"
+    },
     "pose_gpu.py": {
+      "family": "orchestration",
+      "status": "canonical"
+    },
+    "portal_documents.py": {
       "family": "orchestration",
       "status": "canonical"
     },
@@ -868,7 +967,31 @@
       "family": "reconstruction",
       "status": "optional"
     },
+    "terminal_net_prefix.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "s6_rifle_spin.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "wrong_accept_risk.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "point_end_guard.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "point_ending.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
     "post_fit_checks.py": {
+      "family": "reconstruction",
+      "status": "optional"
+    },
+    "origin_guards.py": {
       "family": "reconstruction",
       "status": "optional"
     },
@@ -879,6 +1002,86 @@
     "missed_play.py": {
       "family": "orchestration",
       "status": "canonical"
+    },
+    "racket_path.py": {
+      "family": "pose",
+      "status": "optional"
+    },
+    "racket_f3ed.py": {
+      "family": "pose",
+      "status": "optional"
+    },
+    "racket_f3ed_worker.py": {
+      "family": "pose",
+      "status": "optional"
+    },
+    "racket_path_img.py": {
+      "family": "pose",
+      "status": "optional"
+    },
+    "openrouter_guard.py": {
+      "family": "orchestration",
+      "status": "optional"
+    },
+    "racket_detect_rv.py": {
+      "family": "pose",
+      "status": "optional"
+    },
+    "toss_lead_in.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "clip_tail_extension.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "post_end_tail.py": {
+      "family": "tracking",
+      "status": "optional"
+    },
+    "score_gap_rescue.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "quiet_gap_split.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "extra_starts.py": {
+      "family": "point_ledger",
+      "status": "optional"
+    },
+    "ball_centre_smoothing.py": {
+      "family": "events",
+      "status": "optional"
+    },
+    "event_sequence_stride.py": {
+      "family": "events",
+      "status": "optional"
+    },
+    "ball_gap_candidates.py": {
+      "family": "tracking",
+      "status": "optional"
+    },
+    "court_band_repair.py": {
+      "family": "court",
+      "status": "optional"
+    },
+    "camera_continuation.py": {
+      "family": "court",
+      "status": "optional"
+    },
+    "court_far_line_proposal.py": {
+      "family": "court",
+      "status": "optional"
+    },
+    "court_surface_region.py": {
+      "family": "court",
+      "status": "optional"
+    },
+    "ball_selector_locks.py": {
+      "family": "tracking",
+      "status": "optional"
     }
   }
 }

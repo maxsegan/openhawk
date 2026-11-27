@@ -83,6 +83,15 @@ ROUNDS = 2
 PRUNE_MODES = ("off", "time_witness")
 PRUNE_AUDIO_Z = 8.0
 MATCH_START, MATCH_END = 1.5, 4.0
+# Optional per-attempt beam budget (lane fit-early-exit-20261104; default off). Every beam fit of
+# an attempt costs about what its baseline fit cost, so with a budget of B work-clock seconds
+# (``s6_work_clock``, deterministic at fixed code and inputs) the attempt runs
+# n = floor(B / c) predicted fits, c = the baseline's clock seconds: round 1 keeps the first
+# clamp(n, 1, BRANCHES) ranked branches; round 2 runs in full after a round-1 gain, otherwise
+# its first clamp(n - BRANCHES, 0, BRANCHES). A baseline without a clock record is not limited.
+# Beam fits are the larger part of a match's S6 card time and a few long attempts take most of
+# it at a low win rate (cv/experiments/fit_early_exit/REPORT.md). Rollback: unset or ``off``.
+BUDGET_ENV = "TENNIS_EVENT_BEAM_BUDGET"
 
 
 def _resolve(path) -> Path:
@@ -810,6 +819,69 @@ def pruned(c: dict) -> bool:
     return families == {"audio"} and (c["audio_z"] or 0.0) < PRUNE_AUDIO_Z
 
 
+def beam_budget() -> float | None:
+    """``TENNIS_EVENT_BEAM_BUDGET``: per-attempt work-clock seconds, or None (off)."""
+    value = os.environ.get(BUDGET_ENV, "off").strip().lower()
+    if value in ("", "off"):
+        return None
+    budget = float(value)
+    if budget <= 0:
+        raise ValueError(f"{BUDGET_ENV} must be off or a positive number of seconds")
+    return budget
+
+
+def clock_seconds(result: dict | None) -> float | None:
+    """Work-clock seconds an S6 result spent: its component (and split-fallback) results'
+    ``work_clock.clock_seconds``, else its own; None when none is recorded."""
+    if not result:
+        return None
+    total, found = 0.0, False
+
+    def walk(x):
+        nonlocal total, found
+        if isinstance(x, dict):
+            clock = x.get("work_clock")
+            if isinstance(clock, dict) and "clock_seconds" in clock:
+                total += float(clock["clock_seconds"])
+                found = True
+                return
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(result.get("component_results") or [])
+    walk((result.get("split_fallback") or {}).get("records") or [])
+    if not found and isinstance(result.get("work_clock"), dict):
+        clock = result["work_clock"].get("clock_seconds")
+        if clock is not None:
+            total, found = float(clock), True
+    return total if found else None
+
+
+def budget_width(a: Attempt, st: dict, r: int, budget: float | None) -> tuple[int, dict | None]:
+    """Branches this round may run under the per-attempt budget, and its record."""
+    if budget is None:
+        return BRANCHES, None
+    cost = clock_seconds(_result(a.baseline))
+    record = {"budget_seconds": budget, "baseline_clock_seconds": cost}
+    if not cost:
+        record["width"] = BRANCHES
+        record["reason"] = "no_baseline_clock"
+        return BRANCHES, record
+    n = int(budget // cost)
+    gained = any(h.get("round", 0) >= 1 for h in st["history"])
+    if r == 1:
+        width = max(1, min(BRANCHES, n))
+    elif gained:
+        width = BRANCHES
+    else:
+        width = max(0, min(BRANCHES, n - BRANCHES * (r - 1)))
+    record["width"] = width
+    return width, record
+
+
 def _plan_attempt(
     match: Match,
     a: Attempt,
@@ -818,6 +890,7 @@ def _plan_attempt(
     out: Path,
     r: int,
     prune: str = "off",
+    budget: float | None = None,
 ):
     """This round's branches for one attempt -> list of (name, manifest, folder)."""
     flights = flights_of(_result(st["incumbent"]))
@@ -856,13 +929,16 @@ def _plan_attempt(
     rec = {"slots": [], "branches": [], "cands": {}}
     if prune != "off":
         rec["pruned"] = dropped
+    width, budget_record = budget_width(a, st, r, budget)
+    if budget_record is not None:
+        rec["budget"] = budget_record
     st["rounds"][str(r)] = rec
     rec["slots"] = [
         {"slot": s["slot"], "ranked": [cand_id(c) for c in s["ranked"]]} for s in per_slot
     ]
     rec["cands"] = {cand_id(c): c for s in per_slot for c in s["ranked"]}
     jobs = []
-    for j in range(BRANCHES):
+    for j in range(width):
         chosen = [s["ranked"][j] for s in per_slot if len(s["ranked"]) > j]
         if not chosen:
             break
@@ -1036,6 +1112,32 @@ def shared_paint_cache(attempts: list[Attempt], shared: Path) -> Path:
     return shared
 
 
+STATE_IDENTITY = "STATE_IDENTITY.json"
+
+
+def _bind_state_identity(out: Path, state_path: Path, budget: float | None) -> None:
+    """Refuse to resume a beam ``STATE.json`` written under another ``TENNIS_EVENT_BEAM_BUDGET``.
+    Kept rounds were planned and pruned under the old budget, so a resume would mix the two while
+    the summary recorded only the new one. A STATE without an identity file predates this check
+    and cannot be bound either; start such a tree in a fresh output directory."""
+    identity_path = out / STATE_IDENTITY
+    identity = {"budget_seconds": budget}
+    if state_path.is_file():
+        if not identity_path.is_file():
+            raise ValueError(
+                f"{state_path} has no {STATE_IDENTITY}; its beam budget is unknown, so it cannot be"
+                f" resumed at {BUDGET_ENV}={budget}. Use a fresh output directory."
+            )
+        recorded = _load(identity_path)
+        if recorded.get("budget_seconds") != budget:
+            raise ValueError(
+                f"{state_path} was written at budget_seconds={recorded.get('budget_seconds')}; "
+                f"resuming at {budget} would mix budgets. Use a fresh output directory."
+            )
+        return
+    identity_path.write_text(json.dumps(identity) + "\n")
+
+
 def run(
     match: Match,
     attempts: list[Attempt],
@@ -1073,11 +1175,13 @@ def _run(
 ) -> dict:
     if prune not in PRUNE_MODES:
         raise ValueError(f"unknown beam prune mode {prune!r}")
+    budget = beam_budget()
     calibration = calibrate(match, attempts) if calibration is None else calibration
     (out / "CALIBRATION.json").write_text(json.dumps(calibration, indent=2) + "\n")
     lag = {"modes": calibration["modes"], "spread": calibration["spread"]}
     state_path = out / "STATE.json"
     state = _load(state_path) if state_path.is_file() else {}
+    _bind_state_identity(out, state_path, budget)
     by_key = {}
     for a in attempts:
         by_key[a.key] = a
@@ -1110,7 +1214,7 @@ def _run(
                     if "error" not in b
                 ]
                 continue
-            jobs += _plan_attempt(match, a, st, cands[key], out, r, prune)
+            jobs += _plan_attempt(match, a, st, cands[key], out, r, prune, budget)
         save()
         fit_many(jobs)
         jobs = []
@@ -1132,6 +1236,7 @@ def _run(
     summary = {
         "schema": SCHEMA,
         "prune": prune,
+        **({"budget_seconds": budget} if budget is not None else {}),
         "calibration": calibration,
         "attempts": len(attempts),
         "candidates": sum(len(c) for c in cands.values()),

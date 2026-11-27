@@ -136,36 +136,88 @@ def line_scores(gray: np.ndarray, court_to_image: np.ndarray) -> dict[str, float
     is at least ``_CONTRAST`` grey levels above both sides 9 px away: a thin bright stripe,
     not a bright region. Crowd, boards and sky rarely pass it along a whole line.
     """
-    height, width = gray.shape
     out: dict[str, float | None] = {}
-    for name, points in _MODEL_POINTS.items():
-        pixels = _to_image(court_to_image, points)
-        if not np.isfinite(pixels).all():
-            out[name] = None
-            continue
-        direction = pixels[-1] - pixels[0]
-        length = float(np.linalg.norm(direction))
-        if length < 20:
-            out[name] = None
-            continue
-        normal = np.array([-direction[1], direction[0]]) / length
-        offsets = np.array([-9.0, -2.0, -1.0, 0.0, 1.0, 2.0, 9.0])
-        probes = pixels[:, None, :] + offsets[None, :, None] * normal[None, None, :]
-        inside = (
-            (probes[..., 0] >= 1).all(axis=1)
-            & (probes[..., 0] < width - 1).all(axis=1)
-            & (probes[..., 1] >= 1).all(axis=1)
-            & (probes[..., 1] < height - 1).all(axis=1)
-        )
-        if int(inside.sum()) < _MIN_VISIBLE:
-            out[name] = None
-            continue
-        xy = np.rint(probes[inside]).astype(int)
-        values = gray[xy[..., 1], xy[..., 0]].astype(float)
-        stripe = values[:, 1:6].max(axis=1)
-        sides = np.maximum(values[:, 0], values[:, 6])
-        out[name] = float(((stripe - sides) >= _CONTRAST).mean())
+    for name in _MODEL_POINTS:
+        geometry = _line_geometry(court_to_image, name)
+        out[name] = None if geometry is None else _shift_score(gray, *geometry, 0)
     return out
+
+
+def _line_geometry(court_to_image: np.ndarray, name: str) -> tuple | None:
+    """Projected samples and unit image normal of one model line, or None off the picture."""
+    pixels = _to_image(court_to_image, _MODEL_POINTS[name])
+    if not np.isfinite(pixels).all():
+        return None
+    direction = pixels[-1] - pixels[0]
+    length = float(np.linalg.norm(direction))
+    if length < 20:
+        return None
+    return pixels, np.array([-direction[1], direction[0]]) / length
+
+
+def _shift_score(gray: np.ndarray, pixels: np.ndarray, normal: np.ndarray, shift: int):
+    """``line_scores``' hit fraction of the line moved ``shift`` px along its normal."""
+    height, width = gray.shape
+    offsets = np.array([-9.0, -2.0, -1.0, 0.0, 1.0, 2.0, 9.0]) + float(shift)
+    probes = pixels[:, None, :] + offsets[None, :, None] * normal[None, None, :]
+    inside = (
+        (probes[..., 0] >= 1).all(axis=1)
+        & (probes[..., 0] < width - 1).all(axis=1)
+        & (probes[..., 1] >= 1).all(axis=1)
+        & (probes[..., 1] < height - 1).all(axis=1)
+    )
+    if int(inside.sum()) < _MIN_VISIBLE:
+        return None
+    xy = np.rint(probes[inside]).astype(int)
+    values = gray[xy[..., 1], xy[..., 0]].astype(float)
+    stripe = values[:, 1:6].max(axis=1)
+    sides = np.maximum(values[:, 0], values[:, 6])
+    return float(((stripe - sides) >= _CONTRAST).mean())
+
+
+#: Farthest a court-width line's paint is looked for when deciding it is displaced (1080p).
+MAX_DISPLACED_PX = 60
+
+
+def shifted_scores(
+    gray: np.ndarray, court_to_image: np.ndarray, shift_px: int
+) -> tuple[dict[str, float | None], list[str]]:
+    """Best hit fraction of each line within ``shift_px`` of its projection, and the deciding
+    lines whose paint is displaced: not within ``shift_px`` (below ``TRIGGER``) but on the paint
+    (``ON_PAINT``) further out, closer than half the gap to the nearest other court-width line
+    (so a neighbouring painted line is never taken for it). A faint line found nowhere is
+    neither. The near service line stays non-deciding, as in the unshifted rule."""
+    geometry = {name: _line_geometry(court_to_image, name) for name in _MODEL_POINTS}
+    within: dict[str, float | None] = {}
+    for name, line in geometry.items():
+        scores = (
+            []
+            if line is None
+            else [_shift_score(gray, *line, s) for s in range(-shift_px, shift_px + 1)]
+        )
+        scores = [score for score in scores if score is not None]
+        within[name] = max(scores) if scores else None
+    displaced = []
+    for name in DECIDING:
+        line = geometry[name]
+        if line is None or (within[name] is not None and within[name] >= TRIGGER):
+            continue
+        pixels, normal = line
+        middle = pixels[len(pixels) // 2]
+        gaps = [
+            abs(float(np.dot(other[0][len(other[0]) // 2] - middle, normal)))
+            for other_name, other in geometry.items()
+            if other_name in _WIDTH_LINES and other_name != name and other is not None
+        ]
+        reach = int(min([MAX_DISPLACED_PX, *[gap / 2.0 for gap in gaps]]))
+        outside = [
+            _shift_score(gray, pixels, normal, sign * s)
+            for s in range(shift_px + 1, reach + 1)
+            for sign in (-1, 1)
+        ]
+        if any(score is not None and score >= ON_PAINT for score in outside):
+            displaced.append(name)
+    return within, displaced
 
 
 def worst_deciding(scores: Mapping[str, float | None]) -> float | None:
@@ -563,9 +615,158 @@ SUPPLIED_ROW_FIELD = "court_paint_supplied_row"
 _ABSTAIN_KEYS = ("P", "supported", "status", "reason")
 
 
-def frame_on_paint(gray: np.ndarray, projection: np.ndarray) -> bool | None:
-    """Whether one frame's court is on the paint; ``None`` if no deciding line is scorable."""
-    return scores_on_paint(line_scores(gray, ground_homography(projection)))
+def frame_on_paint(
+    gray: np.ndarray,
+    projection: np.ndarray,
+    shift_px: int = 0,
+    far_line_proposal: bool | str = False,
+) -> bool | None:
+    """Whether one frame's court is on the paint; ``None`` if no deciding line is scorable.
+
+    ``shift_px`` > 0 (default-off switch below): every line is scored at its best offset within
+    ``shift_px``, and a deciding line whose paint is displaced further out (``shifted_scores``)
+    puts the frame off the paint.
+
+    ``far_line_proposal`` (default-off ``TENNIS_COURT_FAR_LINE_PROPOSAL``): a frame this test
+    puts off the paint is re-read by ``court_far_line_proposal.assess`` (aggregated faint-line
+    profiles, constrained to the court's re-assignments along the long axis) and counts on the
+    paint only when every deciding line is present there and no re-assignment explains it.
+    ``far_line_proposal="strict"``: the proposal decides every frame the unshifted test puts off,
+    also those only ``shift_px`` accepts."""
+    verdict = _frame_on_paint_proposed(gray, projection, shift_px, far_line_proposal)
+    if verdict is False and far_corner_mode() == "on":
+        return far_corner_on_paint(gray, projection, shift_px)
+    return verdict
+
+
+def _frame_on_paint_proposed(
+    gray: np.ndarray,
+    projection: np.ndarray,
+    shift_px: int,
+    far_line_proposal: bool | str,
+) -> bool | None:
+    if far_line_proposal == "strict" and shift_px:
+        unshifted = _frame_on_paint(gray, projection, 0)
+        if unshifted is not False:
+            # On the paint, or not scorable (None): an unscorable frame stays undecided, as in
+            # every other mode (next4 b8cfae5c counted it off the paint; next-pin-r3 A3).
+            return unshifted
+        verdict = False
+    else:
+        verdict = _frame_on_paint(gray, projection, shift_px)
+    if verdict is False and far_line_proposal:
+        from cv.pipeline import court_far_line_proposal
+
+        decision = court_far_line_proposal.assess(
+            gray, ground_homography(projection), shift_px or court_far_line_proposal.SHIFT_PX
+        )
+        return decision["decision"] == "supported"
+    return verdict
+
+
+#: ``TENNIS_S6_PAINT_FAR_CORNER=off|on`` (camera-collapse-20261111, default ``off``). On Madrid
+#: clay the middle of the far baseline is scrubbed off over a match (Ostapenko-Waltert): only its
+#: ends in the alleys and corners stay painted, so a correct camera fails the far baseline and
+#: every run is abstained. With ``on`` a frame the test above puts off the paint is accepted when
+#: the far baseline is the only failing line: the far baseline's two alley end segments are on
+#: the paint, and the near baseline, the far service line, every visible sideline and the centre
+#: line are too (all scored at their best offset within the verify shift, with no displaced
+#: deciding line). A camera one band off along the court puts the far baseline's alley segments
+#: on bare court (the far service line has no alley part) and fails.
+FAR_CORNER_ENV = "TENNIS_S6_PAINT_FAR_CORNER"
+FAR_CORNER_SAMPLES = 16
+FAR_CORNER_MIN_SIDELINES = 3
+
+
+def far_corner_mode() -> str:
+    mode = os.environ.get(FAR_CORNER_ENV, "off").strip().lower() or "off"
+    if mode not in ("off", "on"):
+        raise ValueError(f"{FAR_CORNER_ENV} must be off or on, not {mode!r}")
+    return mode
+
+
+def far_corner_scores(gray: np.ndarray, court_to_image: np.ndarray, shift_px: int) -> dict:
+    """Best hit fraction within ``shift_px`` of the far baseline's left and right alley segments."""
+    out: dict[str, float | None] = {}
+    t = np.linspace(0.04, 0.96, FAR_CORNER_SAMPLES)
+    for side, (a, b) in (
+        ("left", (0.0, _SW)),
+        ("right", (court.COURT_W - _SW, court.COURT_W)),
+    ):
+        model = np.c_[a + t * (b - a), np.full_like(t, court.COURT_L)]
+        pixels = _to_image(court_to_image, model)
+        # The alley segment is short; take the normal from the whole far baseline.
+        whole = _line_geometry(court_to_image, "far_baseline")
+        if whole is None or not np.isfinite(pixels).all():
+            out[side] = None
+            continue
+        scores = []
+        for s in range(-shift_px, shift_px + 1):
+            height, width = gray.shape
+            offsets = np.array([-9.0, -2.0, -1.0, 0.0, 1.0, 2.0, 9.0]) + float(s)
+            probes = pixels[:, None, :] + offsets[None, :, None] * whole[1][None, None, :]
+            inside = (
+                (probes[..., 0] >= 1).all(axis=1)
+                & (probes[..., 0] < width - 1).all(axis=1)
+                & (probes[..., 1] >= 1).all(axis=1)
+                & (probes[..., 1] < height - 1).all(axis=1)
+            )
+            if int(inside.sum()) < FAR_CORNER_SAMPLES // 2:
+                continue
+            xy = np.rint(probes[inside]).astype(int)
+            values = gray[xy[..., 1], xy[..., 0]].astype(float)
+            stripe = values[:, 1:6].max(axis=1)
+            sides = np.maximum(values[:, 0], values[:, 6])
+            scores.append(float(((stripe - sides) >= _CONTRAST).mean()))
+        out[side] = max(scores) if scores else None
+    return out
+
+
+def far_corner_on_paint(gray: np.ndarray, projection: np.ndarray, shift_px: int) -> bool:
+    court_to_image = ground_homography(projection)
+    if shift_px:
+        within, displaced = shifted_scores(gray, court_to_image, shift_px)
+        if displaced:
+            return False
+    else:
+        within = line_scores(gray, court_to_image)
+    if within.get("far_baseline") is None:
+        return False
+    others = ("near_baseline", "far_service")
+    if any(within.get(name) is None or within[name] < TRIGGER for name in others):
+        return False
+    lateral = [within.get(name) for name in _LATERAL if within.get(name) is not None]
+    if len(lateral) < FAR_CORNER_MIN_SIDELINES or min(lateral) < TRIGGER:
+        return False
+    corners = far_corner_scores(gray, court_to_image, shift_px)
+    return all(corners[side] is not None and corners[side] >= ON_PAINT for side in corners)
+
+
+def _frame_on_paint(gray: np.ndarray, projection: np.ndarray, shift_px: int) -> bool | None:
+    if not shift_px:
+        return scores_on_paint(line_scores(gray, ground_homography(projection)))
+    within, displaced = shifted_scores(gray, ground_homography(projection), shift_px)
+    if displaced:
+        return False
+    return scores_on_paint(within)
+
+
+#: ``abstain`` verification shift switch (s6-coverage-endings-fix 2026-10-25; default 0 =
+#: unchanged). Each line may sit up to this many pixels off its paint and still count, and a
+#: deciding line whose paint is visibly displaced puts the frame off. A soft broadcast draws a
+#: right camera 3-5 px off and its far lines faintly, so every run of that camera is abstained
+#: and the whole attempt has no supported camera (Rome 2024 Garin/Davidovich Fokina); a camera
+#: one band off stays off. The repair search is unchanged.
+VERIFY_SHIFT_ENV = "TENNIS_S6_PAINT_VERIFY_SHIFT_PX"
+VERIFY_SHIFTS = (0, 4, 6, 8)
+
+
+def verify_shift() -> int:
+    value = os.environ.get(VERIFY_SHIFT_ENV, "").strip()
+    shift = int(value) if value else 0
+    if shift not in VERIFY_SHIFTS:
+        raise ValueError(f"{VERIFY_SHIFT_ENV} must be one of {VERIFY_SHIFTS}")
+    return shift
 
 
 def scores_on_paint(scores: Mapping[str, float | None]) -> bool | None:
@@ -638,6 +839,8 @@ def refine_camera_document(
     *,
     mode: str,
     frame_paths: Mapping[int, str] | None = None,
+    verify_shift_px: int = 0,
+    far_line_proposal: bool | str = False,
 ) -> tuple[dict, dict]:
     """Refit supported rows whose court is off the paint. ``off`` returns the document unchanged.
 
@@ -729,7 +932,15 @@ def refine_camera_document(
                         continue
                     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                     verdicts.append(
-                        [frame, frame_on_paint(gray, np.asarray(rows[index]["P"], float))]
+                        [
+                            frame,
+                            frame_on_paint(
+                                gray,
+                                np.asarray(rows[index]["P"], float),
+                                verify_shift_px,
+                                far_line_proposal,
+                            ),
+                        ]
                     )
                 scored = [ok for _, ok in verdicts if ok is not None]
                 off = bool(scored) and sum(scored) * 2 < len(scored)
@@ -768,6 +979,10 @@ def refine_camera_document(
         "groups": group_receipts,
         "runs": run_receipts,
     }
+    if verify_shift_px:
+        receipt["verify_shift_px"] = verify_shift_px
+    if far_line_proposal:
+        receipt["far_line_proposal"] = "strict" if far_line_proposal == "strict" else "on"
     if not changed and not abstained:
         return document, receipt
     refined_document = dict(document)

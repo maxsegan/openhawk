@@ -59,6 +59,7 @@ UPSTREAM_GATES = (
 REASON_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"source cadence rejected: (\w+)", r"cadence_refused:\1"),
     (r"source resolution rejected: (\w+)", r"resolution_refused:\1"),
+    (r"source_geometry:(\w+)", r"resolution_refused:\1"),
     (r"component cameras differ", "component_cameras_differ"),
     (r"lacks fixed train/check coverage", "train_check_coverage_missing"),
     (r"no completed candidate after \d+ numerical failures", "seed_failure"),
@@ -238,6 +239,17 @@ def attempt_outcome(
             bool(f.get("after_point_end")) for f in final_flights or []
         ),
         "complete_point": bool(verdict.get("complete_point")),
+        # A stitched final fit (TENNIS_S6_STITCH) carries its contract's source declaration.
+        **(
+            {
+                "complete_original_source": (
+                    verdict.get("contact_component_reconstruction") or {}
+                ).get("complete_original_source")
+                is True
+            }
+            if final_source == "stitch"
+            else {}
+        ),
         "components": components,
         "flights": flights,
         "point_end": (
@@ -803,6 +815,14 @@ def attempts_from_disk(out: Path, match_id: str) -> tuple[list[dict], dict | Non
             refits = {r["attempt"]: r for r in _load(refit_path)["runs"]}
         gates = upstream_gates(out / "upstream")
         records, policy = [], None
+        last_serve = dict(
+            zip(
+                (row["key"] for row in summary["attempts"]),
+                point_end_tag.last_serve_attempts(
+                    [row.get("ledger_row") or {} for row in summary["attempts"]]
+                ),
+            )
+        )
         for row in summary["attempts"]:
             folder = Path("fit") / "attempts" / row["key"]
             members = (
@@ -829,7 +849,11 @@ def attempts_from_disk(out: Path, match_id: str) -> tuple[list[dict], dict | Non
                     result = files.result(place / "stage")
                     source = "first_fit" if result else None
                 flights = attempt_flights(result) if result else []
-                point_end = point_end_tag.tag_result(result, flights) if result else None
+                point_end = (
+                    point_end_tag.tag_result(result, flights, last_serve[row["key"]])
+                    if result
+                    else None
+                )
                 if policy is None and files.job(str(place / "job.json")):
                     policy = _load(files.job(str(place / "job.json"))).get("policy")
                 records.append(

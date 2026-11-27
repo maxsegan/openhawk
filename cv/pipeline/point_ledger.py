@@ -24,8 +24,10 @@ split is needed: a clip holding a fault plus its replay can never have one termi
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
+import os
 from pathlib import Path
 
 from cv.pipeline.attempt_observation_scope import SCOPE_FIELDS as OBSERVATION_SCOPE_FIELDS
@@ -155,6 +157,7 @@ LEDGER_FIELDS = [
     "confidence",
     "reasons",
     *SCORE_COLUMNS,
+    "point_server",
     "score_confidence",
     "score_source",
     "outcome_hint",
@@ -163,6 +166,30 @@ LEDGER_FIELDS = [
     "attempts_in_point",
 ]
 POINT_FIELDS = [field for field in LEDGER_FIELDS if field != "attempt_role"]
+# ``server`` is the score grammar's game server (``state_from_columns`` reads it back as such),
+# so inside a tiebreak it stays the tiebreak's first server for every point.  ``point_server``
+# is the board row actually serving the point: equal to ``server`` outside tiebreaks, rotated
+# after the first tiebreak point and then every two (``score_grammar.point_server``; 167/167
+# Hawk-Eye tiebreak serves on 43 matches, against about half with ``server``).  Derived from the
+# row's own score columns at write time.  ``off`` omits the column (the earlier ledger).
+ENV_POINT_SERVER = "TENNIS_LEDGER_POINT_SERVER"
+
+
+def point_server_enabled(environ=None) -> bool:
+    value = (environ if environ is not None else os.environ).get(ENV_POINT_SERVER, "on")
+    if value not in ("on", "off"):
+        raise SystemExit(f"{ENV_POINT_SERVER}={value!r}: expected on or off")
+    return value == "on"
+
+
+def row_point_server(row: dict) -> str:
+    """``point_server`` for a ledger row from its score columns, ``""`` without a state."""
+    from cv.pipeline import score_grammar as sg
+
+    state = sg.state_from_columns(row) if row.get("games_1") not in (None, "") else None
+    return str(sg.point_server(state)) if state is not None else ""
+
+
 SCORE_FOLLOW_SECONDS = 6.0
 DEFAULT_MIN_SCORE_CONFIDENCE = 0.0
 # Measured on the three finals: the decoded state is right 0.945 of the time when the crop
@@ -174,6 +201,26 @@ DEFAULT_MAX_READ_AGE_SECONDS = 15.0
 # point's.  The board cannot yet show *this* attempt's outcome while the rally is still being
 # played, so reading the state a little way into the rally is safe and catches the update.
 DEFAULT_ATTACH_LOOKAHEAD_SECONDS = 5.0
+# Stale-score bridge (point-capture lane, default off; ``--stale-score-bridge``): the board is
+# often hidden for a whole point and shown again only after it, so the first point of a game
+# rests on a read older than the 15 s limit although nothing could have changed the score: the
+# score only moves through a played point, and no other attempt lies between that read and this
+# attempt.  Such a row attaches the state with ``score_source`` ``score_grammar_v1_bridged``.
+# A missed point in between would make it wrong, so the bridge is bounded in time.
+STALE_BRIDGE_SOURCE = "score_grammar_v1_bridged"
+DEFAULT_STALE_BRIDGE_MAX_AGE_SECONDS = 120.0
+# Catch-up attach (score-reading lane, default off; ``--score-catch-up``): the reader sends a
+# crop only when the board changes while the picture is stable, or on a 20 s heartbeat, so the
+# update after a point often reaches the decoder only some seconds into the next attempt - after
+# serve + lookahead - and the attempt is attached the previous point's score.  The board cannot
+# show an attempt's own result before the attempt is over and the board redrawn, so a decoded
+# change between the attach moment and the attempt's end less ``margin`` is the board catching
+# up: the attempt takes the state after it.  Attempt windows can run well past the dead ball
+# (end - dead ball reached 40 s on the point-capture dev set, and the board then shows this
+# attempt's own result inside the window), so the bound is the attempt's last impact peak
+# (the ball is still in play there) when ``catch_up_bound`` is ``impact``.
+DEFAULT_CATCH_UP_MARGIN_SECONDS = 0.0
+CATCH_UP_SOURCE = "score_grammar_v1_catch_up"
 
 
 def score_state_at(score_rows: list[dict], moment: float) -> dict | None:
@@ -234,6 +281,9 @@ def build_scored_ledger(
     min_confidence: float = DEFAULT_MIN_SCORE_CONFIDENCE,
     max_read_age_seconds: float = DEFAULT_MAX_READ_AGE_SECONDS,
     attach_lookahead_seconds: float = DEFAULT_ATTACH_LOOKAHEAD_SECONDS,
+    stale_bridge_max_age: float = 0.0,
+    catch_up_margin: float | None = None,
+    catch_up_bound: str = "impact",
 ) -> list[dict]:
     """One ledger row per detected attempt, with the score it was played on attached.
 
@@ -245,16 +295,32 @@ def build_scored_ledger(
     peak_times = sorted(float(row["t"]) for row in peaks if float(row["z"]) >= peak_z)
     advances = score_advance_times(score_rows)
     rows = []
-    for index, attempt in enumerate(sorted(attempts, key=lambda row: float(row["rally_t_start"]))):
+    ordered = sorted(attempts, key=lambda row: float(row["rally_t_start"]))
+    for index, attempt in enumerate(ordered):
         start = float(attempt["rally_t_start"])
         end = float(attempt["rally_t_end"])
         inside = [time for time in peak_times if start - 0.5 <= time <= end + 0.5]
-        state = score_state_at(score_rows, max(start, min(start + attach_lookahead_seconds, end)))
+        moment = max(start, min(start + attach_lookahead_seconds, end))
+        state = score_state_at(score_rows, moment)
+        caught_up = False
+        if catch_up_margin is not None:
+            bound = end if catch_up_bound == "end" else (inside[-1] if inside else moment)
+            change = next((t for t in advances if moment < t <= bound - catch_up_margin), None)
+            if change is not None:
+                state, caught_up = score_state_at(score_rows, change), True
         confidence = score_row_confidence(state)
         age = score_row_age(state)
         abstained = state is not None and (
             confidence < min_confidence or age > max_read_age_seconds
         )
+        bridged = (
+            abstained
+            and confidence >= min_confidence
+            and age <= stale_bridge_max_age
+            and (index == 0 or float(ordered[index - 1]["rally_t_end"]) <= moment - age)
+        )
+        if bridged:
+            abstained = False
         if abstained:
             state = None
         following = next(
@@ -283,7 +349,11 @@ def build_scored_ledger(
                 },
                 "score_confidence": round(confidence, 4) if state is not None else "",
                 "score_source": (
-                    "score_grammar_v1"
+                    (
+                        STALE_BRIDGE_SOURCE
+                        if bridged
+                        else (CATCH_UP_SOURCE if caught_up else "score_grammar_v1")
+                    )
                     if state is not None
                     else ("abstained" if abstained else "none")
                 ),
@@ -401,6 +471,134 @@ def collapse_to_points(
         row.pop("attempt_role", None)
         collapsed.append(row)
     return collapsed
+
+
+# Bracketed gap fill (score-reading round 3, default off; ``--score-gap-fill``): an attempt the
+# ledger abstained on (its newest read is over the age limit) sits in a stretch where the board
+# was not seen.  The reads on both sides of that stretch still constrain it, together with the
+# attempts the pipeline saw inside it: the score moves only through played points.
+#
+# * Both sides show the same state: no point ended in the stretch, so the attempt was played
+#   on that state.
+# * The sides differ by k points along exactly one legal path (one player won all of them) and
+#   the attempts in the stretch form exactly k points (clock witness): the attempt was played on
+#   the state after the points that ended before it.
+#
+# Anything else keeps the abstention.  Rows filled this way carry ``score_source``
+# ``score_grammar_v1_gap``.
+GAP_FILL_SOURCE = "score_grammar_v1_gap"
+GAP_FILL_MAX_POINTS = 6
+
+
+def _observed(score_rows: list[dict]) -> list[dict]:
+    """Decoded seconds that rest on a read (age 0): the board was seen there.
+
+    With ``score_grammar.READ_AGE_FROM_SENDS_SWITCH`` on (default off), a row without an age is
+    not an observation (off: a missing age counts as 0)."""
+    import os
+
+    from cv.pipeline.score_grammar import READ_AGE_FROM_SENDS_SWITCH
+
+    if os.environ.get(READ_AGE_FROM_SENDS_SWITCH, "off") == "on":
+        return [
+            row
+            for row in score_rows
+            if row.get("read_age_seconds") not in (None, "")
+            and float(row["read_age_seconds"]) == 0.0
+        ]
+    return [row for row in score_rows if float(row.get("read_age_seconds") or 0.0) == 0.0]
+
+
+def _deuce_or_advantage(columns: dict) -> bool:
+    points = {str(columns.get("points_1", "")).upper(), str(columns.get("points_2", "")).upper()}
+    return points == {"40"} or bool(points & {"AD", "A", "ADV"})
+
+
+def _unique_path(before, after, rules, limit: int = GAP_FILL_MAX_POINTS) -> list | None:
+    """The states from ``before`` to ``after`` when exactly one sequence of point winners links
+    them within ``limit`` points; None when there is none or several."""
+    from cv.pipeline import score_grammar as sg
+
+    found: list[list] = []
+    frontier = [[before]]
+    for _ in range(limit):
+        grown = []
+        for path in frontier:
+            for winner in (0, 1):
+                if path[-1].is_finished(rules):
+                    continue
+                state = sg.award_point(path[-1], winner, rules)
+                if state == after:
+                    found.append(path + [state])
+                else:
+                    grown.append(path + [state])
+        if found:
+            return found[0] if len(found) == 1 else None
+        frontier = grown
+    return None
+
+
+def fill_bracketed_gaps(
+    rows: list[dict],
+    score_rows: list[dict],
+    rules=None,
+    *,
+    attach_lookahead_seconds: float = DEFAULT_ATTACH_LOOKAHEAD_SECONDS,
+    max_gap_seconds: float = POINT_CONTINUATION_MAX_GAP_SECONDS,
+) -> int:
+    """Attach a score to abstained rows the bracketing reads and attempts determine (in place).
+
+    Returns the number of rows filled."""
+    from cv.pipeline import score_grammar as sg
+
+    rules = rules or sg.DEFAULT_RULES
+    seen = _observed(score_rows)
+    times = [float(row["t"]) for row in seen]
+    ordered = sorted(rows, key=lambda row: float(row["rally_t_start"]))
+    # clock-witness points over all attempts: (first start, last end)
+    groups: list[list[float]] = []
+    for row in ordered:
+        start, end = float(row["rally_t_start"]), float(row["rally_t_end"])
+        if groups and start - groups[-1][1] <= max_gap_seconds:
+            groups[-1][1] = max(groups[-1][1], end)
+        else:
+            groups.append([start, end])
+    filled = 0
+    for row in ordered:
+        if row.get("score_source") != "abstained":
+            continue
+        start, end = float(row["rally_t_start"]), float(row["rally_t_end"])
+        moment = max(start, min(start + attach_lookahead_seconds, end))
+        k_before = bisect.bisect_right(times, moment) - 1
+        k_after = bisect.bisect_right(times, max(moment, end))
+        if k_before < 0 or k_after >= len(seen):
+            continue
+        before, after = seen[k_before], seen[k_after]
+        s_before, s_after = sg.state_from_columns(before), sg.state_from_columns(after)
+        if s_before is None or s_after is None:
+            continue
+        t0, t1 = float(before["t"]), float(after["t"])
+        ended = [g for g in groups if t0 < g[1] <= t1]
+        if s_before == s_after:
+            # Inside a game the score only repeats through deuce/advantage cycles (40-40 -> Ad ->
+            # 40-40), so identical reads around a deuce/advantage state with an attempt ending in
+            # between are ambiguous (two points or a fault); a fault elsewhere leaves the score as is.
+            if ended and _deuce_or_advantage(before):
+                continue
+            state = before
+        else:
+            path = _unique_path(s_before, s_after, rules)
+            if path is None or len(ended) != len(path) - 1:
+                continue
+            j = sum(1 for g in ended if g[1] < start)
+            state = path[j].as_columns()
+        for column in SCORE_COLUMNS:
+            row[column] = state[column]
+        row["score_confidence"] = before.get("score_confidence", "")
+        row["score_source"] = GAP_FILL_SOURCE
+        row["reasons"] = row["reasons"] + "|score_gap_fill"
+        filled += 1
+    return filled
 
 
 # --- attempt split ------------------------------------------------------------------------
@@ -573,14 +771,19 @@ def write_attempt_ledger(output: Path, rows: list[dict]) -> None:
 
 def write_ledger(output: Path, rows: list[dict], *, fields: list[str] | None = None) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
+    fields = list(fields or LEDGER_FIELDS)
+    if not point_server_enabled():
+        fields = [field for field in fields if field != "point_server"]
+    elif "point_server" in fields:
+        rows = [{**row, "point_server": row_point_server(row)} for row in rows]
     with output.open("w", newline="") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=(fields or LEDGER_FIELDS)
+            fieldnames=fields
             + [
                 key
                 for key in OBSERVATION_SCOPE_FIELDS
-                if any(key in row for row in rows) and key not in (fields or LEDGER_FIELDS)
+                if any(key in row for row in rows) and key not in fields
             ],
             extrasaction="ignore",
         )
@@ -623,6 +826,12 @@ def main() -> None:
     parser.add_argument("--serve-peaks", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--score-gap-fill",
+        action="store_true",
+        help="attach abstained attempts the bracketing reads and attempt count determine "
+        "(score-reading round 3; default off)",
+    )
     parser.add_argument("--peak-z", type=float, default=5.0)
     parser.add_argument("--quiet-gap-seconds", type=float, default=6.0)
     parser.add_argument(
@@ -642,6 +851,11 @@ def main() -> None:
         type=float,
         default=DEFAULT_MAX_READ_AGE_SECONDS,
         help="attach no score when the nearest scoreboard read is older (serve mode)",
+    )
+    parser.add_argument(
+        "--stale-score-bridge",
+        action="store_true",
+        help="attach a stale state when no other attempt lies since its read (default off)",
     )
     args = parser.parse_args()
     held: list[dict] = []
@@ -689,7 +903,24 @@ def main() -> None:
             min_confidence=args.min_score_confidence,
             max_read_age_seconds=args.max_score_read_age,
             attach_lookahead_seconds=args.score_attach_lookahead,
+            stale_bridge_max_age=(
+                DEFAULT_STALE_BRIDGE_MAX_AGE_SECONDS if args.stale_score_bridge else 0.0
+            ),
         )
+        if args.score_gap_fill:
+            from cv.pipeline import score_grammar
+
+            summary = args.score_state.with_suffix(".json")
+            rules = (
+                json.loads(summary.read_text()).get("match_rules") if summary.is_file() else None
+            )
+            fill_bracketed_gaps(
+                attempts,
+                score_rows,
+                score_grammar.MatchRules(**rules) if rules else None,
+                attach_lookahead_seconds=args.score_attach_lookahead,
+                max_gap_seconds=args.point_continuation_gap,
+            )
         annotate_points(attempts, max_gap_seconds=args.point_continuation_gap)
         if args.rows == "points":
             attempts = collapse_to_points(attempts, max_gap_seconds=args.point_continuation_gap)
