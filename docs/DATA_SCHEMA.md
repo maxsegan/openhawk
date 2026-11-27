@@ -95,7 +95,7 @@ skeletons as compact per-frame layers (`cv/pipeline/player_pose_portal.py`).
 
 ## Released dataset
 
-The OpenHawk dataset ([HF-DATASET-LINK]) holds processed outputs of both production runs and
+The OpenHawk dataset (https://huggingface.co/datasets/dothings/openhawk) holds processed outputs of both production runs and
 nothing else: per match the metadata (tour, year, tournament, round, surface, players, score),
 the source frame rate and size, counts and tiers, and the code commit; per serve attempt the
 ledger row and scoreboard reading, the point-end call and ending, the fitted states of its fit
